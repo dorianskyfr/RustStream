@@ -17,10 +17,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_NAME_LEN, PROTOCOL_VERSION, ProtocolError};
+use crate::{MAX_MESSAGE_SIZE, MAX_NAME_LEN, PROTOCOL_VERSION, ProtocolError};
 
 /// Largest frame dimension accepted on the wire (covers 8K).
 pub const MAX_DIMENSION: u32 = 8192;
+/// Largest cursor shape dimension accepted on the wire. Real pointer
+/// shapes are far smaller; the framed-message size limit
+/// ([`MAX_MESSAGE_SIZE`]) bounds the total payload further, see
+/// [`ControlMessage::CursorShape`].
+pub const MAX_CURSOR_DIMENSION: u32 = 256;
 /// Highest frame rate accepted on the wire.
 pub const MAX_FPS: u16 = 360;
 /// Highest bitrate accepted on the wire, in kbit/s (2 Gbit/s).
@@ -167,6 +172,25 @@ pub enum ControlMessage {
     Goodbye {
         reason: String,
     },
+    /// Host → client: the remote cursor shape changed. Shapes are rare and
+    /// must not be lost, so they travel on this reliable stream; only the
+    /// position uses datagrams ([`crate::cursor`]). `rgba` is tightly
+    /// packed RGBA8, converted by the host from the DXGI shape (colour
+    /// shapes keep their premultiplied alpha unchanged).
+    ///
+    /// This variant is appended at the end of the enum so the postcard
+    /// indices of every existing variant are unchanged. `PROTOCOL_VERSION`
+    /// is deliberately *not* bumped: the message is purely additive, and
+    /// pre-1.0 both peers are always upgraded together — a peer that does
+    /// not know this variant is never paired with one that sends it.
+    CursorShape {
+        width: u32,
+        height: u32,
+        /// Hotspot offset from the shape's top-left corner, in pixels.
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 fn check_name(name: &str) -> Result<(), ProtocolError> {
@@ -259,6 +283,35 @@ impl ControlMessage {
                     Ok(())
                 }
             }
+            Self::CursorShape {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => {
+                if *width == 0
+                    || *width > MAX_CURSOR_DIMENSION
+                    || *height == 0
+                    || *height > MAX_CURSOR_DIMENSION
+                {
+                    return Err(ProtocolError::Malformed("cursor shape out of range"));
+                }
+                if *hotspot_x >= *width || *hotspot_y >= *height {
+                    return Err(ProtocolError::Malformed("cursor hotspot out of bounds"));
+                }
+                if rgba.len() != (*width as usize) * (*height as usize) * 4 {
+                    return Err(ProtocolError::Malformed("cursor shape size mismatch"));
+                }
+                // The shape must fit in a single framed control message,
+                // with room to spare for the other fields and the postcard
+                // overhead (a full 256×256 shape therefore cannot be sent;
+                // real pointer shapes are far below this bound).
+                if rgba.len() > MAX_MESSAGE_SIZE - 256 {
+                    return Err(ProtocolError::Malformed("cursor shape too large"));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -306,5 +359,52 @@ mod tests {
         let bytes = postcard::to_allocvec(&msg).expect("encode");
         let back: ControlMessage = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(msg, back);
+    }
+
+    fn cursor_shape(width: u32, height: u32) -> ControlMessage {
+        ControlMessage::CursorShape {
+            width,
+            height,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![0xAB; (width * height * 4) as usize],
+        }
+    }
+
+    #[test]
+    fn cursor_shape_roundtrip_and_validation() {
+        let msg = cursor_shape(32, 48);
+        assert!(msg.validate().is_ok());
+        let bytes = postcard::to_allocvec(&msg).expect("encode");
+        let back: ControlMessage = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(msg, back);
+
+        // Zero or oversized dimensions.
+        assert!(cursor_shape(0, 32).validate().is_err());
+        assert!(cursor_shape(32, 0).validate().is_err());
+        assert!(
+            cursor_shape(MAX_CURSOR_DIMENSION + 1, 32)
+                .validate()
+                .is_err()
+        );
+        // A full-size shape is structurally sound but cannot fit in one
+        // framed message (64 KiB), so validation rejects it too.
+        assert!(
+            cursor_shape(MAX_CURSOR_DIMENSION, MAX_CURSOR_DIMENSION)
+                .validate()
+                .is_err()
+        );
+        // Hotspot outside the shape.
+        let mut m = cursor_shape(32, 32);
+        if let ControlMessage::CursorShape { hotspot_x, .. } = &mut m {
+            *hotspot_x = 32;
+        }
+        assert!(m.validate().is_err());
+        // Pixel buffer not matching the declared dimensions.
+        let mut m = cursor_shape(32, 32);
+        if let ControlMessage::CursorShape { rgba, .. } = &mut m {
+            rgba.pop();
+        }
+        assert!(m.validate().is_err());
     }
 }

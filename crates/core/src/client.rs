@@ -58,6 +58,21 @@ pub enum ClientEvent {
         newly_paired: bool,
     },
     SessionChanged(SessionParams),
+    /// The host pointer moved (or was shown/hidden). Coordinates are
+    /// normalised to `0..=ABS_MAX` over the streamed display.
+    CursorMoved {
+        x: u16,
+        y: u16,
+        visible: bool,
+    },
+    /// The host cursor shape changed. `rgba` is tightly packed RGBA8.
+    CursorShape {
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        rgba: Vec<u8>,
+    },
     Stats(SessionStats),
     Disconnected {
         reason: String,
@@ -383,6 +398,21 @@ async fn session(
                     awaiting_key = true;
                     request_key(&mut last_key_request, &ctl_tx);
                 }
+                // Datagrams are dispatched on their kind byte *before* the
+                // video reassembler, which rejects unknown kinds.
+                if d.first().copied() == Some(ruststream_protocol::cursor::KIND_CURSOR) {
+                    match ruststream_protocol::cursor::CursorPosition::parse(&d) {
+                        Ok(p) => {
+                            let _ = events.send(ClientEvent::CursorMoved {
+                                x: p.x,
+                                y: p.y,
+                                visible: p.visible,
+                            });
+                        }
+                        Err(e) => tracing::debug!(error = %e, "malformed cursor datagram"),
+                    }
+                    continue;
+                }
                 match reasm.push(d) {
                     Ok(Some(f)) => {
                         if f.lost_before > 0 && !f.meta.keyframe {
@@ -418,6 +448,15 @@ async fn session(
                         s.height = p.height;
                     }
                     let _ = events.send(ClientEvent::SessionChanged(p));
+                }
+                Some(ControlMessage::CursorShape { width, height, hotspot_x, hotspot_y, rgba }) => {
+                    let _ = events.send(ClientEvent::CursorShape {
+                        width,
+                        height,
+                        hotspot_x,
+                        hotspot_y,
+                        rgba,
+                    });
                 }
                 Some(ControlMessage::Ping { nonce }) => {
                     let _ = ctl_tx.send(ControlMessage::Pong { nonce });

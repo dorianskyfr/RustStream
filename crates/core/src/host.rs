@@ -13,17 +13,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ruststream_capture::{CaptureError, DisplayDesc, FrameSource, TestPattern};
+use ruststream_capture::{CaptureError, DisplayDesc, FrameSource, TestPattern, target_size};
 pub use ruststream_codec::EncoderPreference;
 use ruststream_codec::{EncodeOutcome, EncoderSettings, VideoEncoder};
 use ruststream_input::{InjectBackend, Injector, NullBackend};
 use ruststream_network::stream::{recv_msg, send_msg};
 use ruststream_network::transport::{self, close_code};
 use ruststream_network::{Connection, Endpoint, NetError, RecvStream, SendStream};
+use ruststream_protocol::cursor::CursorPosition;
 use ruststream_protocol::video::FrameMeta;
 use ruststream_protocol::{
-    ControlMessage, DisplayInfo, Hello, InputEvent, PROTOCOL_VERSION, RejectReason, SessionParams,
-    VideoCodec,
+    ABS_MAX, ControlMessage, DisplayInfo, Hello, InputEvent, PROTOCOL_VERSION, RejectReason,
+    SessionParams, VideoCodec,
 };
 use ruststream_security::{
     AttemptLimiter, DeviceIdentity, Fingerprint, TrustStore, commitment, random_nonce, sas_code,
@@ -519,6 +520,9 @@ fn refresh_geometry(geometry: &Geometry, display_index: u32) {
 
 enum VideoEvent {
     Resized(SessionParams),
+    /// The remote cursor shape changed; relayed to the client on the
+    /// reliable control stream.
+    CursorShape(ruststream_capture::CursorShape),
     Stats {
         width: u32,
         height: u32,
@@ -554,7 +558,19 @@ async fn run_session(
             return Err(reject(&conn, &mut send, RejectReason::HostError).await);
         }
     };
-    let (width, height) = opened.source.size();
+    let (src_width, src_height) = opened.source.size();
+    // The client may cap the streamed resolution; the host downscales
+    // before encoding and announces the reduced size, never the native one.
+    let (width, height) = target_size(src_width, src_height, req.max_width, req.max_height);
+    if (width, height) != (src_width, src_height) {
+        tracing::info!(
+            src_width,
+            src_height,
+            width,
+            height,
+            "streaming at the client's requested resolution cap"
+        );
+    }
     let refresh = opened
         .selected
         .as_ref()
@@ -638,6 +654,8 @@ async fn run_session(
             source: opened.source,
             encoder,
             params,
+            max_width: req.max_width,
+            max_height: req.max_height,
             stop: stop.clone(),
             keyframe: keyframe.clone(),
             events: video_tx,
@@ -665,6 +683,23 @@ async fn run_session(
                 Some(VideoEvent::Resized(p)) => {
                     refresh_geometry(&geometry, p.display);
                     let _ = ctl_tx.send(ControlMessage::SessionChanged(p));
+                }
+                Some(VideoEvent::CursorShape(shape)) => {
+                    let msg = ControlMessage::CursorShape {
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot_x: shape.hotspot_x,
+                        hotspot_y: shape.hotspot_y,
+                        rgba: shape.rgba,
+                    };
+                    // A shape that cannot pass wire validation (e.g. too
+                    // large for one framed message) is dropped here instead
+                    // of killing the control writer with a framing error.
+                    if msg.validate().is_ok() {
+                        let _ = ctl_tx.send(msg);
+                    } else {
+                        tracing::debug!("cursor shape dropped: fails wire validation");
+                    }
                 }
                 Some(VideoEvent::Stats { width, height, fps, bitrate_mbps, encode_us }) => {
                     shared.emit(HostEvent::Stats(HostStats {
@@ -733,9 +768,25 @@ struct VideoCtx {
     source: Box<dyn FrameSource>,
     encoder: Box<dyn VideoEncoder>,
     params: SessionParams,
+    /// The client's resolution cap from the session request (0 = no limit
+    /// on that axis), reapplied whenever the source size changes.
+    max_width: u32,
+    max_height: u32,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<VideoEvent>,
+}
+
+/// Normalises a display-pixel coordinate to `0..=ABS_MAX`, mirroring
+/// [`InputEvent::abs_from_view`] (the mapping clients use for absolute
+/// input, applied here in the opposite direction). Out-of-display
+/// positions (pointer on another screen) are clamped to the edges.
+fn normalize_cursor_coord(v: i32, extent: u32) -> u16 {
+    if extent <= 1 {
+        return 0;
+    }
+    let t = v.clamp(0, extent as i32 - 1) as f32 / (extent - 1) as f32;
+    (t.clamp(0.0, 1.0) * f32::from(ABS_MAX)).round() as u16
 }
 
 fn video_loop(mut c: VideoCtx) {
@@ -746,11 +797,18 @@ fn video_loop(mut c: VideoCtx) {
     let mut pending = false;
     let mut force_key = true;
     let mut frame_id: u32 = 0;
+    let mut cursor_seq: u32 = 0;
+    let mut last_cursor: Option<(u16, u16, bool)> = None;
     let mut bits = Vec::with_capacity(1 << 20);
     let mut encode_w = Window::new(600);
     let mut rate = RateMeter::new(Duration::from_secs(1));
     let mut last_stats = Instant::now();
+    // Streamed (post-scale) size, announced in `params`; the source size is
+    // tracked separately so a mid-session source change re-derives the
+    // streamed size from the client's cap.
     let mut size = (c.params.width, c.params.height);
+    let mut src_size = c.source.size();
+    let mut scaled: Vec<u8> = Vec::new();
     let mut capture_errors = 0u32;
 
     while !c.stop.load(Ordering::Acquire) {
@@ -785,6 +843,38 @@ fn video_loop(mut c: VideoCtx) {
                 continue;
             }
         }
+        // Remote cursor: polled after every capture pass, because a
+        // pointer-only update produces no frame and must still reach the
+        // client. Nothing is allocated or sent unless something changed:
+        // a new shape is relayed once (reliable control stream), a moved
+        // or shown/hidden pointer goes out as one small datagram.
+        if let Some(cur) = c.source.cursor_state() {
+            if let Some(shape) = cur.shape {
+                let _ = c.events.send(VideoEvent::CursorShape(shape));
+            }
+            let pos = (
+                normalize_cursor_coord(cur.x, src_size.0),
+                normalize_cursor_coord(cur.y, src_size.1),
+                cur.visible,
+            );
+            if last_cursor != Some(pos) {
+                last_cursor = Some(pos);
+                cursor_seq = cursor_seq.wrapping_add(1);
+                let update = CursorPosition {
+                    seq: cursor_seq,
+                    x: pos.0,
+                    y: pos.1,
+                    visible: pos.2,
+                };
+                match ruststream_network::cursor::send_cursor(&c.conn, update) {
+                    Ok(()) => {}
+                    Err(NetError::Datagram(quinn::SendDatagramError::ConnectionLost(_))) => {
+                        break;
+                    }
+                    Err(e) => tracing::debug!(error = %e, "cursor datagram failed"),
+                }
+            }
+        }
         let now = Instant::now();
         if !pending || now < next_due {
             continue;
@@ -792,19 +882,39 @@ fn video_loop(mut c: VideoCtx) {
         let Some(frame) = c.source.last_frame() else {
             continue;
         };
-        if (frame.width, frame.height) != size {
-            size = (frame.width, frame.height);
-            c.params.width = frame.width;
-            c.params.height = frame.height;
-            let _ = c.events.send(VideoEvent::Resized(c.params));
-            force_key = true;
+        if (frame.width, frame.height) != src_size {
+            src_size = (frame.width, frame.height);
+            let streamed = target_size(frame.width, frame.height, c.max_width, c.max_height);
+            if streamed != size {
+                size = streamed;
+                c.params.width = size.0;
+                c.params.height = size.1;
+                let _ = c.events.send(VideoEvent::Resized(c.params));
+                force_key = true;
+            }
         }
         let timestamp_us =
             unix_micros().saturating_sub(frame.captured_at.elapsed().as_micros() as u64);
         let t0 = Instant::now();
+        // Downscale to the streamed size when the cap reduced it; the
+        // encoder only ever sees frames at `size`.
+        let (encode_data, enc_w, enc_h): (&[u8], u32, u32) = if (frame.width, frame.height) != size
+        {
+            ruststream_capture::scale_bgra(
+                frame.data,
+                frame.width,
+                frame.height,
+                &mut scaled,
+                size.0,
+                size.1,
+            );
+            (&scaled, size.0, size.1)
+        } else {
+            (frame.data, frame.width, frame.height)
+        };
         let outcome = c
             .encoder
-            .encode(frame.data, frame.width, frame.height, force_key, &mut bits);
+            .encode(encode_data, enc_w, enc_h, force_key, &mut bits);
         match outcome {
             Ok(EncodeOutcome::Encoded { keyframe }) => {
                 encode_w.record_duration(t0.elapsed());

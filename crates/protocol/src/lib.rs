@@ -11,12 +11,16 @@
 //! * **Video** — unreliable QUIC datagrams carrying fragments of encoded
 //!   frames ([`video`]). A lost fragment invalidates one frame only; the client
 //!   then asks for a keyframe instead of waiting for a retransmission.
+//! * **Cursor** — unreliable QUIC datagrams carrying the host pointer
+//!   position ([`cursor`]); the newest update wins. The pointer shape, which
+//!   is rare and must not be lost, travels on the control stream.
 //!
 //! Stream messages are encoded with `postcard` and framed with a little-endian
 //! `u32` length prefix ([`framing`]). Video datagrams use a fixed binary header
 //! so that the hot path never goes through serde.
 
 pub mod control;
+pub mod cursor;
 pub mod framing;
 pub mod input;
 pub mod video;

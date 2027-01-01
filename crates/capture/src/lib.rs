@@ -12,14 +12,18 @@
 
 use std::time::{Duration, Instant};
 
+mod cursor;
 #[cfg(windows)]
 pub mod dxgi;
 mod pattern;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod rotate;
+mod scale;
 
+pub use cursor::{color_to_rgba, monochrome_to_rgba};
 pub use pattern::TestPattern;
 pub use rotate::Rotation;
+pub use scale::{scale_bgra, target_size};
 
 /// One captured frame. `data` is BGRA8, `width * 4` bytes per row, and both
 /// dimensions are even (odd desktop sizes are cropped by one pixel because
@@ -48,6 +52,37 @@ pub enum CaptureError {
     System(String),
 }
 
+/// A converted cursor shape (tightly packed RGBA8), as reported by
+/// [`FrameSource::cursor_state`] when the host pointer shape changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShape {
+    pub width: u32,
+    pub height: u32,
+    /// Hotspot offset from the shape's top-left corner, in pixels.
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    /// `width * height * 4` bytes of RGBA8.
+    pub rgba: Vec<u8>,
+}
+
+/// The host pointer state known to a [`FrameSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorUpdate {
+    /// Position in display pixels (top-left origin of the captured
+    /// display). Callers normalise it over the display size before sending
+    /// it anywhere.
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    /// Bumped every time a new shape is converted. Lets callers tell a
+    /// shape change apart from a plain position update.
+    pub shape_generation: u64,
+    /// The new shape, present only on the first
+    /// [`FrameSource::cursor_state`] call after `shape_generation`
+    /// changed; `None` on later calls with the same generation.
+    pub shape: Option<CursorShape>,
+}
+
 /// A source of desktop frames. Not shared between threads: a capture
 /// pipeline owns it on a dedicated thread.
 pub trait FrameSource: Send {
@@ -61,6 +96,14 @@ pub trait FrameSource: Send {
 
     /// The most recent frame returned by `next_frame`, if any.
     fn last_frame(&self) -> Option<Frame<'_>>;
+
+    /// Latest known host pointer state, if this source reports one.
+    /// Updated by `next_frame` (a pointer-only desktop change updates the
+    /// cursor even though it produces no frame). Sources without pointer
+    /// reporting return `None`, always.
+    fn cursor_state(&self) -> Option<CursorUpdate> {
+        None
+    }
 
     /// Human-readable description for logs and the UI.
     fn describe(&self) -> String;

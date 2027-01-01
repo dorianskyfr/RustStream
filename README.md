@@ -2,7 +2,7 @@
 
 Application libre (MIT ou Apache-2.0) de streaming de PC à distance et, à terme, de redirection USB, écrite en Rust pour Windows 10/11 x64. Objectif : une alternative gratuite et open source à Parsec et Shadow PC.
 
-> **Statut : préversion de développement.** Le chemin de bout en bout fonctionne (capture, encodage, réseau chiffré, décodage, affichage, clavier/souris), mais l'encodage est **logiciel** et donc lent. Ne pas utiliser en production. Voir [PROGRESS.md](PROGRESS.md).
+> **Statut : préversion de développement.** Le chemin de bout en bout fonctionne (capture, encodage, réseau chiffré, décodage, affichage, clavier/souris). L'encodage et le décodage H.264 **matériels** Media Foundation sont validés sur Intel Iris Xe, avec repli logiciel OpenH264 ; NVIDIA/AMD ne sont pas encore testés et le tout n'a pas été essayé entre deux PC physiques. Ne pas utiliser en production. Voir [PROGRESS.md](PROGRESS.md).
 
 ## Fonctionnalités disponibles (testées)
 
@@ -11,14 +11,15 @@ Application libre (MIT ou Apache-2.0) de streaming de PC à distance et, à term
 - Appairage sécurisé : code à 6 chiffres affiché sur les deux écrans, confirmé des deux côtés ; révocation des appareils.
 - Découverte automatique des ordinateurs du réseau local.
 - Capture d'écran DXGI Desktop Duplication, multi-écrans, reprise après UAC/verrouillage, changement de résolution.
-- Vidéo H.264 (OpenH264, **logiciel**) en datagrammes QUIC, priorité à l'image la plus récente, récupération après perte par image clé.
+- Vidéo H.264 en datagrammes QUIC, priorité à l'image la plus récente, récupération après perte par image clé : encodeur matériel Media Foundation et décodeur matériel D3D11/DXVA (validés sur Intel Iris Xe), repli logiciel OpenH264 pour les deux, choix Auto/Matériel/Logiciel indépendants.
+- Mise à l'échelle côté hôte : si le client demande une résolution maximale, l'hôte réduit l'image avant encodage (ratio conservé, jamais d'agrandissement) et annonce la taille réduite.
 - Clavier (codes matériels, disposition de l'hôte), souris absolue, molette, relâchement automatique des touches à la déconnexion.
 - Interface Slint épurée, mode sombre/clair, profils Automatique / Performance / Qualité + mode avancé, statistiques en direct.
 - Outil en ligne de commande : hôte sans interface, client, benchmarks.
 
 ## Pas encore disponible
 
-Encodage/décodage matériel (NVENC, AMF, Quick Sync), HEVC/AV1, audio, manettes, souris relative / verrouillage du curseur, redirection USB, connexions par Internet (NAT, relais), installateur. Feuille de route : [PROGRESS.md](PROGRESS.md).
+Validation de l'encodage/décodage matériel sur GPU NVIDIA/AMD (le chemin Media Foundation est générique, via les MFT des pilotes, mais seul Intel Quick Sync sur Iris Xe a été testé), HEVC/AV1, audio, manettes, souris relative / verrouillage du curseur, redirection USB, connexions par Internet (NAT, relais), installateur. Feuille de route : [PROGRESS.md](PROGRESS.md).
 
 ## Compiler
 
@@ -58,8 +59,8 @@ Windows 10/11 x64. Testé sur un seul PC portable (Intel Iris Xe) en boucle loca
 
 ## Limites connues
 
-- Encodage logiciel : 1080p loin de 60 i/s sur un portable (voir [BENCHMARKS.md](BENCHMARKS.md)).
-- Résolution native transmise (pas de mise à l'échelle) ; curseur distant non dessiné (le curseur local reste visible).
+- Matériel validé sur Intel seulement : NVIDIA/AMD non testés ; en repli logiciel OpenH264, le 1080p est loin de 60 i/s sur un portable, et même en matériel 60 i/s ne sont pas garanties (voir [BENCHMARKS.md](BENCHMARKS.md)).
+- Curseur distant non dessiné (le curseur local reste visible).
 - Bureaux HDR non pris en charge.
 - Pas d'accès au bureau sécurisé (UAC, Ctrl+Alt+Suppr) : limite volontaire de Windows.
 

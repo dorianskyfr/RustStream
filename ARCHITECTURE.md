@@ -20,7 +20,7 @@ Dépendances unidirectionnelles : `protocol`, `security` et `telemetry` sont por
 | `security` | Identité d'appareil, empreintes, code d'appairage (SAS), liste de confiance, configurations TLS, limitation des tentatives |
 | `network` | Endpoints QUIC (Quinn), E/S de messages, envoi vidéo en datagrammes, découverte LAN |
 | `capture` | Capture DXGI Desktop Duplication ; mire synthétique pour tests/benchmarks |
-| `codec` | Traits encodeur/décodeur ; backend OpenH264 (logiciel) |
+| `codec` | Traits encodeur/décodeur ; Media Foundation matériel (encodeur MFT, décodeur D3D11/DXVA — validés sur Intel Iris Xe) et OpenH264 logiciel en repli |
 | `input` | Injection `SendInput` avec suivi des touches enfoncées ; hook clavier côté client |
 | `telemetry` | Percentiles exacts sur fenêtre glissante, débits ; 100 % local |
 | `platform-windows` | DPAPI, énumération GPU, nom de machine, conscience DPI, timer 1 ms |
@@ -61,17 +61,20 @@ Réassemblage : au plus 4 images en cours ; **l'image la plus récente gagne** �
 
 ```
 Hôte : DXGI AcquireNextFrame → copie GPU→staging → Map → BGRA (CPU)
-       → BGRA→I420 (SIMD openh264-rs) → OpenH264 (logiciel) → fragments → datagrammes QUIC
-Client : datagrammes → réassemblage → file bornée (3) → OpenH264 → RGBA → SharedPixelBuffer → Slint
+       → [si le client borne la résolution : réduction bilinéaire BGRA côté hôte]
+       → encodeur matériel Media Foundation (BGRA→NV12) ou, en repli, BGRA→I420 → OpenH264 (logiciel)
+       → fragments → datagrammes QUIC
+Client : datagrammes → réassemblage → file bornée (3) → décodeur matériel Media Foundation (D3D11/DXVA)
+       ou OpenH264 → RGBA → SharedPixelBuffer → Slint
 ```
 
 - **Cadence** : thread `rs-host-video` cadencé au fps négocié (≤ fréquence de l'écran). À chaque échéance, la dernière image disponible est encodée ; une image arrivée trop tôt reste « en attente » et n'est jamais perdue, donc l'état final du bureau est toujours transmis.
 - **Images clés** uniquement à la demande (début, perte, erreur de décodage, changement de résolution) : pas d'IDR périodique qui provoquerait des pics de débit.
 - **Changement de résolution** : détecté à la capture → `SessionChanged` + image clé.
 - **Perte d'accès** (UAC, écran verrouillé, changement de mode) : la duplication est recréée automatiquement.
-- **Limites connues** : copie GPU→CPU, encodage logiciel, pas de mise à l'échelle (résolution native transmise), curseur distant non incrusté (le curseur local est visible), HDR non pris en charge.
+- **Limites connues** : copie GPU→CPU (la conversion BGRA→NV12 de l'encodeur matériel est aussi faite sur CPU), mise à l'échelle éventuelle sur CPU, curseur distant non incrusté (le curseur local est visible), HDR non pris en charge. Matériel validé sur Intel Iris Xe seulement ; NVIDIA/AMD passent par leur MFT Media Foundation mais n'ont pas été testés.
 
-**Cible** (phases 3/6) : texture DXGI → encodeur matériel (NVENC/AMF/QSV) sans passage par le CPU ; décodage matériel D3D11VA ; affichage par texture partagée.
+**Cible** (phases 3/6) : texture DXGI → encodeur matériel sans passage par le CPU ; affichage par texture partagée.
 
 ## Entrées
 
