@@ -92,6 +92,9 @@ struct Target {
     address: String,
     pinned: Option<Fingerprint>,
     display: u32,
+    /// Set for an Internet connection through the relay: `address` is
+    /// then the relay's address and the session is joined by this code.
+    relay_code: Option<ruststream_core::protocol::rendezvous::SessionCode>,
 }
 
 struct ClientSession {
@@ -120,6 +123,8 @@ struct App {
     announce_stop: Option<CancelFlag>,
     pairing: Option<PairingRequest>,
     host_peer: Option<String>,
+    /// Session code of this computer on the relay ("" when not registered).
+    relay_code: String,
     host_encoder: String,
     client_decoder: String,
     discovered: HashMap<Fingerprint, (DiscoveredHost, Instant)>,
@@ -403,6 +408,8 @@ impl App {
         }
         ui.set_allow_pairing(self.settings.allow_pairing);
         ui.set_audio_enabled(self.settings.audio_enabled);
+        ui.set_relay_enabled(self.settings.relay_enabled);
+        ui.set_relay_address(s(&self.settings.relay_address));
         ui.invoke_apply_theme();
         self.refresh_hosting();
         self.refresh_computers();
@@ -417,6 +424,7 @@ impl App {
             |ip| format!("{ip}:{}", self.settings.host_port),
         );
         ui.set_local_address(s(addr));
+        ui.set_relay_code(s(&self.relay_code));
         ui.set_host_session_peer(s(self.host_peer.clone().unwrap_or_default()));
     }
 
@@ -514,6 +522,16 @@ impl App {
         }
         self.host_starting = true;
         let ctx = self.ctx.clone();
+        let relay_setting = if self.settings.relay_enabled {
+            parse_address(&self.settings.relay_address)
+        } else {
+            None
+        };
+        if self.settings.relay_enabled && relay_setting.is_none() {
+            self.show_error(
+                "Adresse du relais invalide : l'accès par Internet est désactivé pour ce partage.",
+            );
+        }
         let cfg = HostConfig {
             encoder_preference: host::EncoderPreference::Auto,
             device_name: self.settings.device_name.clone(),
@@ -522,8 +540,12 @@ impl App {
             source: SourceKind::Desktop,
             input: InputMode::Inject,
             pairing_timeout: Duration::from_secs(60),
+            relay: None, // resolved inside the task below
         };
         self.rt.spawn(async move {
+            let relay =
+                relay_setting.and_then(|a| tokio::task::block_in_place(|| resolve(&a).ok()));
+            let cfg = HostConfig { relay, ..cfg };
             let (tx, mut rx) = mpsc::unbounded_channel();
             let result = host::start(&ctx, cfg, tx).await.map_err(|e| e.to_string());
             let ok = result.is_ok();
@@ -563,6 +585,7 @@ impl App {
             req.respond(false);
         }
         self.ui.set_host_request_code(s(""));
+        self.relay_code.clear();
         self.host_peer = None;
         if let Some(h) = self.host.take() {
             self.rt.spawn(h.shutdown());
@@ -576,6 +599,10 @@ impl App {
     fn on_host_event(&mut self, ev: HostEvent) {
         match ev {
             HostEvent::Listening(_) | HostEvent::Paired { .. } => self.refresh_trusted(),
+            HostEvent::RelayRegistered { code, .. } => {
+                self.relay_code = code.display();
+                self.refresh_hosting();
+            }
             HostEvent::PairingRequest(req) => {
                 if self.pairing.is_some() {
                     // One request at a time; the other device can retry.
@@ -648,6 +675,7 @@ impl App {
                 address,
                 pinned: Some(fp),
                 display,
+                relay_code: None,
             });
         }
         if let Some(hex) = id.strip_prefix("lan:") {
@@ -659,6 +687,7 @@ impl App {
                 address: h.addr.to_string(),
                 pinned: None,
                 display,
+                relay_code: None,
             });
         }
         None
@@ -712,7 +741,10 @@ impl App {
         };
         let cfg = ClientConfig {
             decoder_preference: client::DecoderPreference::Auto,
-            address: addr,
+            plan: match c.target.relay_code {
+                Some(code) => client::ConnectPlan::Relay { relay: addr, code },
+                None => client::ConnectPlan::Direct(addr),
+            },
             policy: c
                 .target
                 .pinned
@@ -1177,6 +1209,19 @@ fn wire_callbacks(ui: &AppWindow) {
             a.ui.set_audio_enabled(v);
         });
     });
+    ui.on_set_relay_enabled(|v| {
+        with_app(|a| {
+            a.settings.relay_enabled = v;
+            a.save_settings();
+            a.ui.set_relay_enabled(v);
+        });
+    });
+    ui.on_set_relay_address(|text| {
+        with_app(|a| {
+            a.settings.relay_address = text.trim().to_string();
+            a.save_settings();
+        });
+    });
     ui.on_stop_host_session(|| {
         with_app(|a| {
             if let Some(h) = &a.host {
@@ -1264,15 +1309,46 @@ fn wire_callbacks(ui: &AppWindow) {
             None => a.show_error("Cet ordinateur n'est plus disponible."),
         });
     });
-    ui.on_add_computer(|text| {
-        with_app(|a| match parse_address(&text) {
-            Some(address) => a.connect_to(Target {
-                name: address.clone(),
-                address,
-                pinned: None,
-                display: 0,
-            }),
-            None => a.show_error("Adresse invalide. Exemple : 192.168.1.20 ou mon-pc.local"),
+    ui.on_add_computer(|text, code_text| {
+        with_app(|a| {
+            let code_text = code_text.trim();
+            if !code_text.is_empty() {
+                // Internet connection: the address field names the relay,
+                // falling back to the relay configured in Settings.
+                use ruststream_core::protocol::rendezvous::SessionCode;
+                let Some(code) = SessionCode::normalize(code_text) else {
+                    a.show_error("Code de session invalide (6 caractères, ex. ABC-123).");
+                    return;
+                };
+                let relay = if text.trim().is_empty() {
+                    a.settings.relay_address.clone()
+                } else {
+                    text.to_string()
+                };
+                match parse_address(&relay) {
+                    Some(address) => a.connect_to(Target {
+                        name: format!("Session {code}"),
+                        address,
+                        pinned: None,
+                        display: 0,
+                        relay_code: Some(code),
+                    }),
+                    None => a.show_error(
+                        "Adresse du relais invalide ou absente (à configurer dans les Paramètres).",
+                    ),
+                }
+                return;
+            }
+            match parse_address(&text) {
+                Some(address) => a.connect_to(Target {
+                    name: address.clone(),
+                    address,
+                    pinned: None,
+                    display: 0,
+                    relay_code: None,
+                }),
+                None => a.show_error("Adresse invalide. Exemple : 192.168.1.20 ou mon-pc.local"),
+            }
         });
     });
     ui.on_remove_computer(|id| {
@@ -1445,6 +1521,7 @@ fn main() -> anyhow::Result<()> {
             announce_stop: None,
             pairing: None,
             host_peer: None,
+            relay_code: String::new(),
             host_encoder: String::new(),
             client_decoder: String::new(),
             discovered: HashMap::new(),

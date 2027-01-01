@@ -74,6 +74,10 @@ pub struct HostConfig {
     pub input: InputMode,
     /// How long the host user has to answer a pairing request.
     pub pairing_timeout: Duration,
+    /// Optional rendezvous relay: when set, the host also registers a
+    /// session code with the relay so clients can reach it over the
+    /// Internet (see [`crate::relay`]). `None` = LAN/direct only.
+    pub relay: Option<SocketAddr>,
 }
 
 /// A device asks to pair. Show `code` and ask the user; answer with
@@ -114,6 +118,12 @@ pub struct HostStats {
 #[derive(Debug)]
 pub enum HostEvent {
     Listening(SocketAddr),
+    /// The host registered with the configured relay: clients can join
+    /// over the Internet with this session code (plus the usual pairing).
+    RelayRegistered {
+        relay: SocketAddr,
+        code: ruststream_protocol::rendezvous::SessionCode,
+    },
     PairingRequest(PairingRequest),
     /// The pairing request for this device expired or the client left.
     PairingCancelled {
@@ -141,6 +151,9 @@ pub enum HostEvent {
 /// Running host. Dropping the handle does not stop it; call [`HostHandle::shutdown`].
 pub struct HostHandle {
     local_addr: SocketAddr,
+    /// Session code clients use to reach this host through the relay,
+    /// when one is configured.
+    session_code: Option<ruststream_protocol::rendezvous::SessionCode>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     shared: Arc<Shared>,
@@ -157,6 +170,11 @@ impl std::fmt::Debug for HostHandle {
 impl HostHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The relay session code of this host, if a relay is configured.
+    pub fn session_code(&self) -> Option<ruststream_protocol::rendezvous::SessionCode> {
+        self.session_code
     }
 
     /// Whether new (unknown) devices may request pairing.
@@ -211,8 +229,21 @@ pub async fn start(
     cfg: HostConfig,
     events: mpsc::UnboundedSender<HostEvent>,
 ) -> Result<HostHandle> {
-    let endpoint = transport::server_endpoint(cfg.bind, &ctx.identity)?;
+    // With a relay, the endpoint is built on a socket we keep a clone of
+    // (the relay `Bind` must leave through the QUIC socket itself).
+    let (endpoint, quic_sock) = match cfg.relay {
+        Some(_) => {
+            let (ep, sock) = transport::server_endpoint_shared(cfg.bind, &ctx.identity)?;
+            (ep, Some(sock))
+        }
+        None => (transport::server_endpoint(cfg.bind, &ctx.identity)?, None),
+    };
     let local_addr = endpoint.local_addr()?;
+    let session_code = match cfg.relay {
+        Some(_) => Some(crate::relay::generate_session_code()?),
+        None => None,
+    };
+    let relay_addr = cfg.relay;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shared = Arc::new(Shared {
         allow_pairing: AtomicBool::new(cfg.allow_pairing),
@@ -220,16 +251,31 @@ pub async fn start(
         cfg,
         identity: ctx.identity.clone(),
         trust: ctx.trusted_clients.clone(),
-        events,
+        events: events.clone(),
         limiter: Mutex::new(AttemptLimiter::new(5, Duration::from_secs(60))),
         busy: AtomicBool::new(false),
         active: Mutex::new(None),
     });
     shared.emit(HostEvent::Listening(local_addr));
     tracing::info!(%local_addr, fingerprint = %ctx.identity.fingerprint(), "host listening");
+    if let (Some(relay), Some(code), Some(sock)) = (relay_addr, session_code, quic_sock) {
+        crate::relay::spawn_host_registration(
+            crate::relay::HostRegistration {
+                relay,
+                code,
+                endpoint: endpoint.clone(),
+                quic_sock: sock,
+                fingerprint: ctx.identity.fingerprint().0,
+                identity: ctx.identity.clone(),
+                events: events.clone(),
+            },
+            shutdown_rx.clone(),
+        );
+    }
     let task = tokio::spawn(accept_loop(shared.clone(), endpoint, shutdown_rx));
     Ok(HostHandle {
         local_addr,
+        session_code,
         shutdown: shutdown_tx,
         task,
         shared,

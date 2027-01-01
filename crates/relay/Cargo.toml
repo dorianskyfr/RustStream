@@ -1,0 +1,21 @@
+[package]
+name = "ruststream-relay"
+description = "RustStream rendezvous relay: session-code introduction, NAT hole-punching setup and opaque QUIC forwarding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ruststream-relay"
+path = "src/main.rs"
+
+[dependencies]
+ruststream-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

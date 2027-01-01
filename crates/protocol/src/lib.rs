@@ -20,6 +20,10 @@
 //! * **Gamepad** — complete pad snapshots ([`gamepad`]) travel on the
 //!   control stream as `ControlMessage::GamepadState`: reliable and
 //!   self-replacing, so a button can never stay stuck on the host.
+//! * **Rendezvous** — plain UDP datagrams exchanged with the relay
+//!   ([`rendezvous`]) *before* any QUIC connection exists: session codes,
+//!   address introduction and NAT hole punching setup. The relay only ever
+//!   forwards opaque QUIC packets afterwards.
 //!
 //! Stream messages are encoded with `postcard` and framed with a little-endian
 //! `u32` length prefix ([`framing`]). Video datagrams use a fixed binary header
@@ -31,6 +35,7 @@ pub mod cursor;
 pub mod framing;
 pub mod gamepad;
 pub mod input;
+pub mod rendezvous;
 pub mod video;
 
 pub use control::*;
@@ -49,6 +54,9 @@ pub const DEFAULT_PORT: u16 = 47800;
 
 /// UDP port used for LAN discovery beacons.
 pub const DISCOVERY_PORT: u16 = 47801;
+
+/// Default UDP port of the rendezvous relay (see [`rendezvous`]).
+pub use rendezvous::RELAY_PORT;
 
 /// Upper bound for a single framed stream message. Anything larger is rejected
 /// as malformed before any allocation happens.

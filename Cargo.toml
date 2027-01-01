@@ -11,6 +11,7 @@ members = [
     "crates/input",
     "crates/platform-windows",
     "crates/core",
+    "crates/relay",
     "apps/desktop",
     "apps/cli",
 ]

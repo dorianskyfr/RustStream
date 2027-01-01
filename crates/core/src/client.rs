@@ -39,11 +39,27 @@ use tokio::time::timeout;
 use crate::host::describe_close;
 use crate::{CoreError, Result, unix_micros};
 
+/// How the client reaches the host.
+#[derive(Debug, Clone)]
+pub enum ConnectPlan {
+    /// Direct QUIC connection to a known address (LAN, or a forwarded
+    /// port). The historical behaviour, unchanged.
+    Direct(SocketAddr),
+    /// Through a rendezvous relay: the client joins the host's session
+    /// code at the relay, connects over the relayed path, and tries to
+    /// upgrade to a direct connection by NAT hole punching
+    /// (see [`crate::relay`]).
+    Relay {
+        relay: SocketAddr,
+        code: ruststream_protocol::rendezvous::SessionCode,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     /// Local decoder policy; does not change the stream's network protocol.
     pub decoder_preference: DecoderPreference,
-    pub address: SocketAddr,
+    pub plan: ConnectPlan,
     pub policy: ServerPolicy,
     pub device_name: String,
     pub request: StreamRequest,
@@ -229,12 +245,34 @@ async fn session(
     input_sender: InputSender,
 ) -> Result<String> {
     let _ = events.send(ClientEvent::Connecting);
-    let endpoint = transport::client_endpoint()?;
-    let conn = tokio::select! {
-        r = timeout(Duration::from_secs(10), transport::connect(&endpoint, cfg.address, &identity, cfg.policy)) => {
-            r.map_err(|_| CoreError::Timeout("connecting to host"))??
+    let (endpoint, conn) = match cfg.plan {
+        ConnectPlan::Direct(address) => {
+            let endpoint = transport::client_endpoint()?;
+            let conn = tokio::select! {
+                r = timeout(Duration::from_secs(10), transport::connect(&endpoint, address, &identity, cfg.policy)) => {
+                    r.map_err(|_| CoreError::Timeout("connecting to host"))??
+                }
+                _ = cmd_rx.recv() => return Ok("cancelled".into()),
+            };
+            (endpoint, conn)
         }
-        _ = cmd_rx.recv() => return Ok("cancelled".into()),
+        ConnectPlan::Relay { relay, code } => {
+            // Rendezvous + punching can take a while; run it as a task so
+            // a local cancel aborts it cleanly.
+            let id = identity.clone();
+            let mut task = tokio::spawn(async move {
+                crate::relay::connect_via_relay(&id, relay, code, cfg.policy).await
+            });
+            let (endpoint, conn, path) = tokio::select! {
+                r = &mut task => r.map_err(|e| CoreError::Other(format!("relay connection task failed: {e}")))??,
+                _ = cmd_rx.recv() => {
+                    task.abort();
+                    return Ok("cancelled".into());
+                }
+            };
+            tracing::info!(?path, "relay connection established");
+            (endpoint, conn)
+        }
     };
     let host_fp = transport::peer_fingerprint(&conn)?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(NetError::from)?;

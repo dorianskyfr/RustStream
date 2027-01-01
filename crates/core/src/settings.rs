@@ -62,6 +62,11 @@ pub struct Settings {
     /// Play the remote computer's system audio during a session.
     pub audio_enabled: bool,
     pub host_port: u16,
+    /// Also publish this computer on a rendezvous relay (address below),
+    /// so clients can reach it over the Internet with a session code.
+    pub relay_enabled: bool,
+    /// `host:port` of the relay (e.g. a self-hosted `ruststream-relay`).
+    pub relay_address: String,
     pub computers: Vec<SavedComputer>,
 }
 
@@ -79,6 +84,9 @@ impl Default for Settings {
             allow_pairing: true,
             audio_enabled: true,
             host_port: DEFAULT_PORT,
+            // Internet access stays opt-in, like hosting itself.
+            relay_enabled: false,
+            relay_address: String::new(),
             computers: Vec::new(),
         }
     }
@@ -180,6 +188,7 @@ mod tests {
     fn defaults_are_private() {
         let s = Settings::default();
         assert!(!s.hosting_enabled, "hosting must be opt-in");
+        assert!(!s.relay_enabled, "relay publishing must be opt-in");
         assert_eq!(s.theme, Theme::Dark);
         assert!(s.audio_enabled, "remote audio is on by default");
         assert!(s.stream_request(0).audio);

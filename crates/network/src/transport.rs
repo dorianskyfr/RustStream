@@ -52,6 +52,62 @@ pub fn client_endpoint() -> Result<Endpoint> {
     Ok(Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?)
 }
 
+fn server_config(identity: &DeviceIdentity) -> Result<quinn::ServerConfig> {
+    let tls = ruststream_security::server_config(identity, ALPN)?;
+    let quic = QuicServerConfig::try_from(tls).map_err(|_| NetError::NoCipherSuite)?;
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
+    cfg.transport_config(Arc::new(transport_config()));
+    Ok(cfg)
+}
+
+/// Like [`server_endpoint`], but the caller keeps a clone of the UDP
+/// socket the endpoint is bound to.
+///
+/// The clone is for *sending* only — Quinn owns reception. It exists for
+/// the relay `Bind` datagram (see `ruststream_protocol::rendezvous`): the
+/// relay learns the endpoint's public NAT mapping from a datagram that
+/// provably leaves through the same local socket as the QUIC traffic,
+/// which a separate socket could not guarantee.
+pub fn server_endpoint_shared(
+    bind: SocketAddr,
+    identity: &DeviceIdentity,
+) -> Result<(Endpoint, std::net::UdpSocket)> {
+    let socket = std::net::UdpSocket::bind(bind)?;
+    let sender = socket.try_clone()?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| NetError::Io(std::io::Error::other("no QUIC runtime")))?;
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config(identity)?),
+        socket,
+        runtime,
+    )?;
+    Ok((endpoint, sender))
+}
+
+/// Client endpoint on an ephemeral port that can also *accept*
+/// connections (dual role), plus a clone of its UDP socket for sending.
+///
+/// Dual role is used on the relay path: while the client tries to reach
+/// the host directly, the host fires a probe connection back at the
+/// client's observed address to open its own NAT mapping; the client
+/// endpoint must be able to receive that probe (it is refused — only its
+/// packets matter). The socket clone serves the relay `Bind` datagram,
+/// see [`server_endpoint_shared`].
+pub fn client_endpoint_dual(identity: &DeviceIdentity) -> Result<(Endpoint, std::net::UdpSocket)> {
+    let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let sender = socket.try_clone()?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| NetError::Io(std::io::Error::other("no QUIC runtime")))?;
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config(identity)?),
+        socket,
+        runtime,
+    )?;
+    Ok((endpoint, sender))
+}
+
 /// Connects to a host. With [`ServerPolicy::Pinned`], the TLS handshake fails
 /// unless the host presents the expected certificate.
 pub async fn connect(
