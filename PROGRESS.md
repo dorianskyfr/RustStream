@@ -179,3 +179,12 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
   crates declare explicit versions (wildcard rule). licenses/bans/
   sources verified locally; advisories rest on the CI job.
 - Version bumped to 1.0.0-rc2 for the re-tag; rc1 tag left untouched.
+- cargo-deny advisories round (same day): the fresh RustSec DB flagged
+  vulnerabilities (serde_json, url, zbus) and yanked versions in the
+  lockfile; a full `cargo update` cleared all of them. The seven
+  remaining "unmaintained" notices are ignored per-ID in deny.toml
+  with justifications. Full deny check passes locally (advisories DB
+  fetched over SSH; the VM cannot fetch it over HTTPS).
+- The lockfile refresh moved rustls to 0.23.49, which deprecates
+  `ring::default_provider()`; crypto_provider() keeps ring
+  deliberately (#[allow(deprecated)] with the rationale in tls.rs).

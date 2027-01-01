@@ -33,6 +33,13 @@ full CI (format, clippy, tests, build, cargo-deny) pass on Windows.
   dependency of Slint) and declare explicit versions for the internal
   workspace crates, which recent cargo-deny treats as wildcard
   dependencies when the path is given without a version.
+- Dependency lockfile refresh: clears every RustSec vulnerability and
+  yanked-version error cargo-deny reported (serde_json, url, zbus,
+  serde, among others). The remaining "unmaintained" notices — all
+  transitive Slint-stack crates plus `audiopus_sys`, for which no
+  maintained alternative exists — are ignored explicitly in
+  `deny.toml`, each with its RUSTSEC id and a justification;
+  vulnerabilities and yanked versions remain denied.
 
 ## [1.0.0-rc1] - 2027-01-01
 

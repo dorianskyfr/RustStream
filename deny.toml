@@ -6,6 +6,26 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# "Unmaintained" notices (not vulnerabilities) for crates we cannot
+# replace from here; reviewed 2027-01-01. Vulnerabilities and yanked
+# versions stay denied and are fixed by lockfile updates.
+ignore = [
+    # audiopus_sys: the Opus FFI binding behind the `opus` crate; no
+    # maintained alternative exists. Its CMake 4 issue is worked around
+    # via CMAKE_POLICY_VERSION_MINIMUM (see .cargo/config.toml).
+    "RUSTSEC-2026-0150",
+    # chrono, pin-utils: transitive (Slint/futures stack), no action
+    # available downstream.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0441",
+    # ttf-parser: transitive, font stack of the Slint renderer.
+    "RUSTSEC-2026-0192",
+    # zbus_names / zvariant / zvariant_derive: transitive, D-Bus stack
+    # of Slint's Linux backend (the app ships for Windows).
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0372",
+]
 
 [licenses]
 version = 2

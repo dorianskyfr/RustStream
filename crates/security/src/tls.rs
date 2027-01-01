@@ -24,6 +24,14 @@ use crate::{DeviceIdentity, Fingerprint, Result};
 pub const SERVER_NAME: &str = "ruststream.device";
 
 /// The crypto provider used everywhere (ring, TLS 1.3 suites only).
+///
+/// rustls 0.23.48 deprecates the ring provider because ring offers no
+/// post-quantum key exchange. We keep it deliberately: RustStream peers
+/// authenticate by pinned certificate fingerprints, sessions are short
+/// lived streams on (mostly) local networks, and ring keeps the build
+/// free of the aws-lc-rs C toolchain. Revisit if a PQ requirement ever
+/// becomes real for this threat model.
+#[allow(deprecated)]
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
