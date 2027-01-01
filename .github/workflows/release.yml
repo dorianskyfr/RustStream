@@ -1,0 +1,72 @@
+name: Release
+
+# Builds a GitHub *draft* release from a version tag: portable zip and
+# Inno Setup installer. Publishing the draft stays a human decision —
+# the release notes (CHANGELOG.md) and the known limitations of a
+# pre-release must be checked before it goes out.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  windows:
+    name: Windows release (test, build, installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install NASM (OpenH264 SIMD)
+        run: choco install nasm -y --no-progress
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Tests
+        run: cargo test --workspace
+      - name: Release build
+        run: cargo build --release --workspace
+      - name: Version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Stage portable archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/ruststream.exe dist/
+          Copy-Item target/release/ruststream-cli.exe dist/
+          Copy-Item target/release/ruststream-relay.exe dist/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md, CHANGELOG.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "RustStream-${{ steps.version.outputs.version }}-windows-x64-portable.zip"
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer\ruststream.iss
+      - name: Draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          name: RustStream ${{ github.ref_name }}
+          body: |
+            Draft generated from tag ${{ github.ref_name }}.
+            See CHANGELOG.md for what is in this release — and for its
+            known limitations before publishing, in particular the
+            hardware validations that are still outstanding.
+          files: |
+            RustStream-${{ steps.version.outputs.version }}-windows-x64-portable.zip
+            target/installer/RustStream-Setup-${{ steps.version.outputs.version }}-x64.exe
