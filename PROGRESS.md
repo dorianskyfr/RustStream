@@ -163,3 +163,19 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
 - `cargo test --workspace` : **56 tests, 56 réussis** (protocol 13, security 13, input 5, intégration en boucle locale 5, core 4, codec 3, telemetry 3, platform-windows 3, desktop 3, capture 2, network 2).
 - Revues Codex : 1re revue (SAS forçable hors ligne, image clé, zone d'écran, barre d'outils, tâches de session, saisie CLI) corrigée ; 2e revue (version du protocole, annulation d'appairage par identifiant, réponses anticipées en CLI) corrigée. Limite de 2 passes atteinte sur ce sujet.
 - Application de bureau : Accueil, Performances et Paramètres vérifiés par capture de la fenêtre ; session réelle entre deux instances locales réussie depuis l'interface.
+
+## 2027-01-01 — rc2 fixes (CI completion)
+
+- The rc1 tag's tree could not finish Windows CI: after the libopus
+  CMake fix unblocked Clippy, the Tests step failed on exactly one
+  test and the cargo-deny job failed. Diagnosed from a captured
+  Windows-runner run (branch dev/test-diag, since removed).
+- classify(): a Busy rejection is only "the host is still ending the
+  previous session" (transient, retried) on reconnect attempts; a
+  first attempt now gets the plain rejection with the host's reason.
+  Regression from the phase-5 reconnection work; caught by
+  pairing_disabled_and_busy on the Windows runner.
+- cargo-deny: Unlicense allowed (ksni via Slint); internal workspace
+  crates declare explicit versions (wildcard rule). licenses/bans/
+  sources verified locally; advisories rest on the CI job.
+- Version bumped to 1.0.0-rc2 for the re-tag; rc1 tag left untouched.

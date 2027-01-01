@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc2] - 2027-01-01
+
+Second release candidate: same feature set as rc1; the rc1 tag pointed
+at a tree whose Windows CI could not complete. These fixes make the
+full CI (format, clippy, tests, build, cargo-deny) pass on Windows.
+
 ### Fixed
 - Windows CI/release builds: the bundled libopus (via `audiopus_sys`)
   failed to configure under CMake 4.x, whose compatibility with
@@ -16,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `v1.0.0-rc1` release run at its Clippy step.
 - Two `needless_return` clippy errors in the Windows gamepad factory
   (`crates/input`), which `-D warnings` turned into failures.
+- Client session classification: a `Busy` rejection was always reported
+  as "the host is still ending the previous session" and treated as a
+  transient loss. That wording (and the auto-reconnect retry) now only
+  applies to reconnect attempts, where the ending session is our own;
+  a first attempt rejected as busy is a plain rejection carrying the
+  host's reason ("the host is already in a session"). Found by the
+  `pairing_disabled_and_busy` loopback test on the Windows runner.
+- cargo-deny: allow the `Unlicense` license (ksni, a Linux system-tray
+  dependency of Slint) and declare explicit versions for the internal
+  workspace crates, which recent cargo-deny treats as wildcard
+  dependencies when the path is given without a version.
 
 ## [1.0.0-rc1] - 2027-01-01
 

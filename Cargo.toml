@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc1"
+version = "1.0.0-rc2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -25,16 +25,16 @@ repository = "https://github.com/dorianskyfr/RustStream"
 
 [workspace.dependencies]
 # Internal crates
-ruststream-protocol = { path = "crates/protocol" }
-ruststream-telemetry = { path = "crates/telemetry" }
-ruststream-security = { path = "crates/security" }
-ruststream-network = { path = "crates/network" }
-ruststream-audio = { path = "crates/audio" }
-ruststream-capture = { path = "crates/capture" }
-ruststream-codec = { path = "crates/codec" }
-ruststream-input = { path = "crates/input" }
-ruststream-platform-windows = { path = "crates/platform-windows" }
-ruststream-core = { path = "crates/core" }
+ruststream-protocol = { path = "crates/protocol", version = "1.0.0-rc2" }
+ruststream-telemetry = { path = "crates/telemetry", version = "1.0.0-rc2" }
+ruststream-security = { path = "crates/security", version = "1.0.0-rc2" }
+ruststream-network = { path = "crates/network", version = "1.0.0-rc2" }
+ruststream-audio = { path = "crates/audio", version = "1.0.0-rc2" }
+ruststream-capture = { path = "crates/capture", version = "1.0.0-rc2" }
+ruststream-codec = { path = "crates/codec", version = "1.0.0-rc2" }
+ruststream-input = { path = "crates/input", version = "1.0.0-rc2" }
+ruststream-platform-windows = { path = "crates/platform-windows", version = "1.0.0-rc2" }
+ruststream-core = { path = "crates/core", version = "1.0.0-rc2" }
 
 # External crates
 anyhow = "1"

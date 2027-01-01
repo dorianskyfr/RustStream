@@ -25,6 +25,8 @@ allow = [
     "BSL-1.0",
     "OFL-1.1",
     "CDLA-Permissive-2.0",
+    # ksni (Linux system tray, via Slint) is public-domain Unlicense.
+    "Unlicense",
     # Slint is used under its Royalty-free Desktop license (attribution shown
     # in Settings > About). See docs/LICENSES.md.
     "LicenseRef-Slint-Royalty-free-2.0",

@@ -281,6 +281,10 @@ struct SessionOutcome {
 /// [`CoreError`], which does not say whether retrying makes sense.
 #[derive(Debug, Default)]
 struct SessionFacts {
+    /// This attempt is a supervisor retry of a session that was already
+    /// established once: a `Busy` rejection then means the host has not
+    /// finished ending *our* previous session yet.
+    reconnect_attempt: bool,
     connected_at: Option<Instant>,
     host_fingerprint: Option<Fingerprint>,
     newly_paired: bool,
@@ -312,10 +316,13 @@ fn classify(result: Result<String>, facts: &SessionFacts) -> SessionOutcome {
             reason,
             ..base
         },
-        // The host still considers our previous session alive (its
-        // QUIC idle timeout has not fired yet): transient — the next
-        // attempt, a few seconds later, will find the slot free.
-        Err(CoreError::Rejected(RejectReason::Busy)) => SessionOutcome {
+        // On a reconnect attempt, the host still considers our previous
+        // session alive (its QUIC idle timeout has not fired yet):
+        // transient — the next attempt, a few seconds later, will find
+        // the slot free. A first attempt has no previous session: the
+        // host is busy with someone else, which is a plain rejection
+        // and falls through to the generic arm below.
+        Err(CoreError::Rejected(RejectReason::Busy)) if facts.reconnect_attempt => SessionOutcome {
             kind: EndKind::Lost,
             reason: "the host is still ending the previous session".to_string(),
             ..base
@@ -635,7 +642,10 @@ async fn session(
     input_sender: InputSender,
     reconnect_attempt: bool,
 ) -> SessionOutcome {
-    let mut facts = SessionFacts::default();
+    let mut facts = SessionFacts {
+        reconnect_attempt,
+        ..SessionFacts::default()
+    };
     let result = session_flow(
         identity,
         cfg,
