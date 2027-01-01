@@ -4,8 +4,10 @@
 //!   `ruststream-security`, tuned for real-time traffic.
 //! * [`stream`]: length-prefixed message I/O on reliable streams.
 //! * [`video`]: sending/receiving encoded frames as QUIC datagrams.
+//! * [`cursor`]: sending cursor position updates as QUIC datagrams.
 //! * [`discovery`]: LAN discovery beacons (UDP broadcast).
 
+pub mod cursor;
 pub mod discovery;
 pub mod stream;
 pub mod transport;

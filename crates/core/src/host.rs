@@ -20,10 +20,11 @@ use ruststream_input::{InjectBackend, Injector, NullBackend};
 use ruststream_network::stream::{recv_msg, send_msg};
 use ruststream_network::transport::{self, close_code};
 use ruststream_network::{Connection, Endpoint, NetError, RecvStream, SendStream};
+use ruststream_protocol::cursor::CursorPosition;
 use ruststream_protocol::video::FrameMeta;
 use ruststream_protocol::{
-    ControlMessage, DisplayInfo, Hello, InputEvent, PROTOCOL_VERSION, RejectReason, SessionParams,
-    VideoCodec,
+    ABS_MAX, ControlMessage, DisplayInfo, Hello, InputEvent, PROTOCOL_VERSION, RejectReason,
+    SessionParams, VideoCodec,
 };
 use ruststream_security::{
     AttemptLimiter, DeviceIdentity, Fingerprint, TrustStore, commitment, random_nonce, sas_code,
@@ -519,6 +520,9 @@ fn refresh_geometry(geometry: &Geometry, display_index: u32) {
 
 enum VideoEvent {
     Resized(SessionParams),
+    /// The remote cursor shape changed; relayed to the client on the
+    /// reliable control stream.
+    CursorShape(ruststream_capture::CursorShape),
     Stats {
         width: u32,
         height: u32,
@@ -680,6 +684,23 @@ async fn run_session(
                     refresh_geometry(&geometry, p.display);
                     let _ = ctl_tx.send(ControlMessage::SessionChanged(p));
                 }
+                Some(VideoEvent::CursorShape(shape)) => {
+                    let msg = ControlMessage::CursorShape {
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot_x: shape.hotspot_x,
+                        hotspot_y: shape.hotspot_y,
+                        rgba: shape.rgba,
+                    };
+                    // A shape that cannot pass wire validation (e.g. too
+                    // large for one framed message) is dropped here instead
+                    // of killing the control writer with a framing error.
+                    if msg.validate().is_ok() {
+                        let _ = ctl_tx.send(msg);
+                    } else {
+                        tracing::debug!("cursor shape dropped: fails wire validation");
+                    }
+                }
                 Some(VideoEvent::Stats { width, height, fps, bitrate_mbps, encode_us }) => {
                     shared.emit(HostEvent::Stats(HostStats {
                         width,
@@ -756,6 +777,18 @@ struct VideoCtx {
     events: mpsc::UnboundedSender<VideoEvent>,
 }
 
+/// Normalises a display-pixel coordinate to `0..=ABS_MAX`, mirroring
+/// [`InputEvent::abs_from_view`] (the mapping clients use for absolute
+/// input, applied here in the opposite direction). Out-of-display
+/// positions (pointer on another screen) are clamped to the edges.
+fn normalize_cursor_coord(v: i32, extent: u32) -> u16 {
+    if extent <= 1 {
+        return 0;
+    }
+    let t = v.clamp(0, extent as i32 - 1) as f32 / (extent - 1) as f32;
+    (t.clamp(0.0, 1.0) * f32::from(ABS_MAX)).round() as u16
+}
+
 fn video_loop(mut c: VideoCtx) {
     #[cfg(windows)]
     let _timer = ruststream_platform_windows::HighResolutionTimer::new();
@@ -764,6 +797,8 @@ fn video_loop(mut c: VideoCtx) {
     let mut pending = false;
     let mut force_key = true;
     let mut frame_id: u32 = 0;
+    let mut cursor_seq: u32 = 0;
+    let mut last_cursor: Option<(u16, u16, bool)> = None;
     let mut bits = Vec::with_capacity(1 << 20);
     let mut encode_w = Window::new(600);
     let mut rate = RateMeter::new(Duration::from_secs(1));
@@ -806,6 +841,38 @@ fn video_loop(mut c: VideoCtx) {
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
+            }
+        }
+        // Remote cursor: polled after every capture pass, because a
+        // pointer-only update produces no frame and must still reach the
+        // client. Nothing is allocated or sent unless something changed:
+        // a new shape is relayed once (reliable control stream), a moved
+        // or shown/hidden pointer goes out as one small datagram.
+        if let Some(cur) = c.source.cursor_state() {
+            if let Some(shape) = cur.shape {
+                let _ = c.events.send(VideoEvent::CursorShape(shape));
+            }
+            let pos = (
+                normalize_cursor_coord(cur.x, src_size.0),
+                normalize_cursor_coord(cur.y, src_size.1),
+                cur.visible,
+            );
+            if last_cursor != Some(pos) {
+                last_cursor = Some(pos);
+                cursor_seq = cursor_seq.wrapping_add(1);
+                let update = CursorPosition {
+                    seq: cursor_seq,
+                    x: pos.0,
+                    y: pos.1,
+                    visible: pos.2,
+                };
+                match ruststream_network::cursor::send_cursor(&c.conn, update) {
+                    Ok(()) => {}
+                    Err(NetError::Datagram(quinn::SendDatagramError::ConnectionLost(_))) => {
+                        break;
+                    }
+                    Err(e) => tracing::debug!(error = %e, "cursor datagram failed"),
+                }
             }
         }
         let now = Instant::now();

@@ -840,6 +840,30 @@ impl App {
                 self.ui.set_stream_width(p.width as i32);
                 self.ui.set_stream_height(p.height as i32);
             }
+            ClientEvent::CursorMoved { x, y, visible } => {
+                let ui = &self.ui;
+                ui.set_remote_cursor_x(f32::from(x) / f32::from(ABS_MAX));
+                ui.set_remote_cursor_y(f32::from(y) / f32::from(ABS_MAX));
+                ui.set_remote_cursor_visible(visible);
+            }
+            ClientEvent::CursorShape {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => {
+                // The message was validated on the control stream, so the
+                // buffer always matches the declared dimensions.
+                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+                buf.make_mut_bytes().copy_from_slice(&rgba);
+                let ui = &self.ui;
+                ui.set_cursor_image(Image::from_rgba8(buf));
+                ui.set_remote_cursor_w(width as f32);
+                ui.set_remote_cursor_h(height as f32);
+                ui.set_remote_cursor_hotspot_x(hotspot_x as f32);
+                ui.set_remote_cursor_hotspot_y(hotspot_y as f32);
+            }
             ClientEvent::Stats(st) => {
                 self.ui
                     .set_stats(model(session_stat_lines(&st, &self.client_decoder)));
@@ -883,6 +907,7 @@ impl App {
         ui.set_connecting(false);
         ui.set_client_code(s(""));
         ui.set_capture_paused(false);
+        ui.set_remote_cursor_visible(false);
         ui.set_frame(Image::default());
         ui.set_stats(model(Vec::new()));
         ui.set_remote_displays(model(Vec::new()));
