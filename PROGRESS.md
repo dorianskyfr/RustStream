@@ -1,10 +1,10 @@
 # Avancement de RustStream
 
-Dernière mise à jour : 2026-11-20. Ce fichier permet de reprendre le développement sans perdre les décisions.
+Dernière mise à jour : 2027-01-01. Ce fichier permet de reprendre le développement sans perdre les décisions.
 
 ## État actuel
 
-Phases 0 et 1 terminées ; phase 2 fonctionnelle de bout en bout **en boucle locale**. Encodeur et décodeur H.264 matériels Media Foundation validés sur Intel Iris Xe ; repli OpenH264 disponible pour les deux. Pas encore testé entre deux PC physiques.
+Phases 0 et 1 terminées ; phase 2 fonctionnelle de bout en bout **en boucle locale**. Encodeur et décodeur H.264 matériels Media Foundation validés sur Intel Iris Xe ; repli OpenH264 disponible pour les deux. Mise à l'échelle de la résolution côté hôte ajoutée (tests unitaires verts ; test d'intégration en boucle locale écrit mais non exécuté dans la VM du 2027-01-01, UDP bloqué — voir les résultats ci-dessous). Pas encore testé entre deux PC physiques.
 
 ## Décisions structurantes
 
@@ -31,6 +31,7 @@ Phases 0 et 1 terminées ; phase 2 fonctionnelle de bout en bout **en boucle loc
 - Décodeur « Microsoft H264 Video Decoder MFT (D3D11/DXVA; Intel(R) Iris(R) Xe Graphics) » : device matériel et textures NV12 liées au décodeur vérifiés, MTA privé, copie GPU→CPU et conversion BT.601 limitée vers RGBA avec tampons réutilisés (SSE2 exact sur x64, chemin scalaire pour les fins de ligne/autres architectures). Test matériel réellement exécuté : sortie dans le même appel pour chaque AU valide, erreur moyenne < 12 sur chaque canal RGB, 320×180→640×360, reprise sur IDR après P perdue ou corrompue. Le client affiche le nom réel et `bench-loopback` accepte `--decoder auto|hardware|software`.
 - Entrées : injection `SendInput` avec relâchement garanti, hook clavier client, projection multi-écrans (tests unitaires).
 - Moteur de session : tests d'intégration en boucle locale avec QUIC/TLS/H.264 réels : appairage, reconnexion épinglée, révocation, refus, imposteur, appairage désactivé, une seule session à la fois, confirmation locale obligatoire du code.
+- Mise à l'échelle de la résolution côté hôte (`crates/capture/src/scale.rs`) : l'hôte applique la borne `max_width`/`max_height` de la demande du client (0 = natif, jamais d'agrandissement, ratio conservé, dimensions paires) en réduisant l'image BGRA par interpolation bilinéaire avant encodage ; la taille réduite est celle annoncée dans `Welcome`/`SessionChanged` et donnée à l'encodeur, y compris après un changement de taille de la source en cours de session. 10 tests unitaires (bornes, ratio, pixels exacts d'un redimensionnement 2×) et un test d'intégration en boucle locale (mire 1280×720 plafonnée à 640×360 : paramètres annoncés et images décodées vérifiés à 640×360). **Validation partielle : tests unitaires exécutés et verts ; pas encore validée en boucle locale complète ni entre deux PC physiques** — le test d'intégration n'a pas pu s'exécuter dans la VM Linux du 2027-01-01 (UDP bloqué, voir les résultats ci-dessous) et reste à faire passer sur une machine ordinaire.
 - CLI : `info`, `host`, `connect`, `trusted`, `bench-loopback`, `bench-capture`.
 - Application de bureau : nouvelle interface (fond marine, cartes en verre, barre latérale à icônes, carte principale avec sélecteur d'ordinateur, débit et latence en direct avec courbes, vignettes d'ordinateurs, barre de titre sombre). Session réelle lancée **depuis l'interface** entre deux instances sur le même PC (`RUSTSTREAM_CONFIG_DIR`) : même code affiché des deux côtés, appairage, flux reçu (≈ 2,5 Mbit/s, aller-retour 0,4 ms en boucle locale), fin de session par « Terminer ».
 
@@ -40,7 +41,7 @@ Phases 0 et 1 terminées ; phase 2 fonctionnelle de bout en bout **en boucle loc
 
 ## Restant (par phase)
 
-- **Phase 2** : essai réel entre deux PC Windows ; incrustation du curseur distant ; mise à l'échelle de la résolution ; **écrans pivotés (portrait)** : la rotation DXGI est désormais appliquée à la copie (`crates/capture/src/rotate.rs`, tests unitaires des 4 orientations), mais **pas encore validée sur un vrai écran pivoté**.
+- **Phase 2** : essai réel entre deux PC Windows ; incrustation du curseur distant ; **écrans pivotés (portrait)** : la rotation DXGI est désormais appliquée à la copie (`crates/capture/src/rotate.rs`, tests unitaires des 4 orientations), mais **pas encore validée sur un vrai écran pivoté**.
 - **Phase 3** : validation des MFT NVIDIA/AMD, entrée et rendu GPU sans copie CPU, audio WASAPI + Opus, manettes, souris relative et verrouillage du curseur, débit adaptatif, mesure du temps d'affichage.
 - **Phase 4** : audit des pilotes USB (usbipd-win, usbip-win2), redirection USB encapsulée dans QUIC.
 - **Phase 5** : traversée NAT, relais auto-hébergeable, reconnexion automatique.
@@ -68,6 +69,12 @@ target/release/ruststream-cli.exe bench-capture --seconds 5
 ```
 
 ## Derniers résultats de tests
+
+2027-01-01 — mise à l'échelle de la résolution côté hôte, VM Linux x64, Rust 1.101.0 :
+- `cargo fmt --all -- --check` : OK.
+- `cargo clippy -p ruststream-capture -p ruststream-protocol --all-targets` et `-p ruststream-core` : 0 avertissement Clippy (reste un avertissement de manifeste préexistant, « dépendance `tracing` inutilisée » dans `ruststream-capture`, présent à l'identique sur le code non modifié).
+- `cargo test -p ruststream-capture -p ruststream-protocol` : **31 tests, 31 réussis** (capture 18, dont les 10 nouveaux tests de `scale` ; protocol 13).
+- `cargo test -p ruststream-core` : unitaires **4 réussis** ; intégration en boucle locale **2 réussis, 4 échoués pour une raison d'environnement, pas de code** : cette VM bloque l'UDP (`sendto` sur 127.0.0.1 → `EPERM`, vérifié hors Rust avec Python ; le TCP loopback passe), donc la connexion QUIC expire après 10 s avant tout établissement de session. Échec identique sur le code non modifié (`git stash`) : 2 réussis / 3 échoués avant le changement, 2 réussis / 4 échoués après — l'échec supplémentaire est le nouveau test de plafonnement, qui échoue au même endroit (connexion) et reste donc **à valider sur une machine où l'UDP loopback est permis**. Les deux tests qui réussissent sont ceux qui n'établissent pas de session.
 
 2026-11-20 — ajout du décodeur MF, Windows x64, Rust 1.100.0, bac à sable Codex :
 - `cargo fmt --all -- --check` : OK ; `cargo clippy --workspace --all-targets` : 0 avertissement Clippy.
