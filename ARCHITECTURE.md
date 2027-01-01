@@ -88,7 +88,8 @@ Client : datagrammes → réassemblage → file bornée (3) → décodeur matér
 
 Voir [SECURITY.md](SECURITY.md).
 
-## Redirection USB (phase 4, non commencée)
+## Redirection USB — reportée après la 1.0 (audit phase 4, 2027-01-01)
 
-Architecture envisagée, à valider par un audit :
-1. Énumération locale (SetupAPI / libusb) ; 2. export du périphérique (usbipd-win, déjà signé) ; 3. transport USB/IP **encapsulé dans la connexion QUIC authentifiée** (jamais de serveur USB/IP exposé) ; 4. côté distant, pilote VHCI (usbip-win2 ou équivalent signé) ; 5. libération et restauration du périphérique. Aucun pilote ne sera installé sans consentement explicite, et la désinstallation sera documentée.
+Décision : pas de redirection USB généraliste dans la 1.0. L'audit complet est dans [docs/validation/AUDIT-USB.md](docs/validation/AUDIT-USB.md) ; en résumé, faire apparaître chez l'hôte un périphérique branché chez le client exige un pilote noyau VHCI côté hôte, Windows n'en fournit pas, et le projet ne peut pas signer le sien (certificat EV réservé aux organisations). Le seul VHCI libre signé et maintenu (usbip-win2) reste un pilote noyau tiers au profil de risque documenté, et le couple Windows ↔ Windows avec usbipd-win n'est validé par aucun des deux projets.
+
+Voie future consignée (post-1.0, en opt-in explicite, pilotes installés par l'utilisateur, jamais par RustStream) : 1. détection d'usbipd-win côté client (export) et d'usbip-win2 côté hôte (attache) ; 2. transport USB/IP **encapsulé dans la connexion QUIC authentifiée** (jamais de serveur USB/IP exposé) ; 3. orchestration de l'attache/détache par RustStream, libération et restauration du périphérique en fin de session. Préalables : validation du couple sur deux PC physiques et documentation des risques (SECURITY.md).

@@ -1,6 +1,6 @@
 # RustStream
 
-Application libre (MIT ou Apache-2.0) de streaming de PC à distance et, à terme, de redirection USB, écrite en Rust pour Windows 10/11 x64. Objectif : une alternative gratuite et open source à Parsec et Shadow PC.
+Application libre (MIT ou Apache-2.0) de streaming de PC à distance, écrite en Rust pour Windows 10/11 x64. Objectif : une alternative gratuite et open source à Parsec et Shadow PC.
 
 > **Statut : préversion de développement.** Le chemin de bout en bout fonctionne (capture, encodage, réseau chiffré, décodage, affichage, clavier/souris). L'encodage et le décodage H.264 **matériels** Media Foundation sont validés sur Intel Iris Xe, avec repli logiciel OpenH264 ; NVIDIA/AMD ne sont pas encore testés et le tout n'a pas été essayé entre deux PC physiques. Ne pas utiliser en production. Voir [PROGRESS.md](PROGRESS.md).
 
@@ -19,7 +19,7 @@ Application libre (MIT ou Apache-2.0) de streaming de PC à distance et, à term
 
 ## Pas encore disponible
 
-Validation de l'encodage/décodage matériel sur GPU NVIDIA/AMD (le chemin Media Foundation est générique, via les MFT des pilotes, mais seul Intel Quick Sync sur Iris Xe a été testé), HEVC/AV1, audio, manettes, souris relative / verrouillage du curseur, redirection USB, connexions par Internet (NAT, relais), installateur. Feuille de route : [PROGRESS.md](PROGRESS.md).
+Validation de l'encodage/décodage matériel sur GPU NVIDIA/AMD (le chemin Media Foundation est générique, via les MFT des pilotes, mais seul Intel Quick Sync sur Iris Xe a été testé), HEVC/AV1, connexions par Internet (NAT, relais), installateur. L'audio, les manettes et la souris relative / le verrouillage du curseur sont implémentés au niveau code et attendent leur validation en session réelle (voir [PROGRESS.md](PROGRESS.md)). La **redirection USB généraliste est reportée après la 1.0** : l'audit de la phase 4 a établi qu'elle exige un pilote noyau VHCI côté hôte, hors périmètre de la 1.0 — voir [docs/validation/AUDIT-USB.md](docs/validation/AUDIT-USB.md). Feuille de route : [PROGRESS.md](PROGRESS.md).
 
 ## Compiler
 
