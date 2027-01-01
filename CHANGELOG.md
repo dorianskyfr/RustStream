@@ -1,0 +1,85 @@
+# Changelog
+
+All notable changes to RustStream are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0-rc1] - 2027-01-01
+
+First release candidate of the 1.0 line. Everything below is implemented
+and covered by unit tests on the portable code; see **Known limitations**
+for what has *not* been validated yet — this pre-release exists to run
+those validations.
+
+### Added
+
+- **Remote cursor overlay**: the host cursor's shape (reliable control
+  message) and position (dedicated datagrams) are drawn over the stream
+  on the client, and the local cursor is hidden over the video area.
+- **Host-side resolution scaling**: the host honours the client's
+  `max_width`/`max_height` cap with a bilinear BGRA scaler before
+  encoding (ratio preserved, never upscales, even dimensions).
+- **Adaptive bitrate**: the negotiated bitrate is now a ceiling; a
+  tested policy controller lowers/raises the encoder target from the
+  client's per-second reports (frame drops, RTT, decode time), with
+  hysteresis and a floor.
+- **End-to-end audio**: host system audio (WASAPI loopback) encoded in
+  Opus, carried in the existing authenticated QUIC connection
+  (datagrams, bounded jitter buffer, loss concealment on the client).
+  Negotiated per session, with a desktop setting.
+- **Gamepads**: local pads (gilrs) are forwarded as complete snapshots
+  over the control stream and applied to virtual Xbox 360 pads on the
+  host via ViGEmBus. ViGEmBus is never installed by RustStream: without
+  it, the feature degrades cleanly and the session continues.
+- **Relative mouse / pointer lock**: clicking the video locks the
+  pointer; movement is sent as relative deltas (`MouseMoveRel`, which
+  the host already applied) with the remote cursor as the visible
+  pointer.
+- **Internet connectivity (phase 5)**: rendezvous relay
+  (`ruststream-relay`, self-hostable, one command) with 6-character
+  session codes, NAT hole punching with a relayed fallback, and
+  automatic client reconnection (exponential backoff, 5-minute budget,
+  session resume for already-paired devices, input purge between
+  attempts, relay slot reclaim by the same device). Pairing (SAS code)
+  remains mandatory; the session code is not an authentication secret.
+- **Estimated display latency**: video frames carry the host monotonic
+  capture instant; an NTP-style clock sync on the control stream
+  estimates the offset between the two monotonic clocks, yielding an
+  *estimated* capture → presentation latency (p50/p95 over the last
+  300 frames), shown in the CLI and desktop stats and reported to the
+  host. It is an estimate, not a measurement.
+- **Session export**: a structured JSON report of a finished session
+  (versions, negotiated parameters, direct/relayed path, final stats,
+  estimated latency, audio counters, reconnection events) — CLI
+  `--export-session <file>`, and one file per session in the desktop
+  app's `sessions` folder.
+- **Windows installer**: per-user Inno Setup installer (no admin
+  rights) with desktop app, CLI and relay, plus a tag-triggered
+  release workflow that builds a portable zip and the installer and
+  creates a draft GitHub release.
+
+### Known limitations
+
+- **Not yet validated between two physical PCs.** The full two-PC
+  validation grid (see `docs/validation/`) — video, input, audio,
+  gamepads, reconnection, relayed sessions — still has to be run;
+  several Windows-only code paths (DXGI cursor capture, WASAPI,
+  ViGEm sink, Slint overlay) are compile-checked at best.
+- **NVIDIA/AMD Media Foundation encoders/decoders unvalidated.** The
+  hardware path is generic (the GPU vendors' MFTs), but only Intel
+  Quick Sync on Iris Xe has actually been tested.
+- **Rotated (portrait) displays unvalidated.** DXGI rotation is applied
+  and unit-tested, but never exercised on a real rotated screen,
+  including pointer position on such displays.
+- **General-purpose USB redirection is postponed past 1.0.** It
+  requires a kernel-mode virtual host controller driver on the host,
+  which this project cannot sign or distribute; see
+  `docs/validation/AUDIT-USB.md` for the full audit and the recorded
+  future route (user-installed usbipd-win/usbip-win2 interop over the
+  QUIC connection).
+- The relay/rendezvous path has never run on real network sockets yet
+  (unit-tested logic only); a public relay deployment is pending the
+  two-PC validation.
+
+[1.0.0-rc1]: https://github.com/dorianskyfr/RustStream/releases/tag/v1.0.0-rc1
