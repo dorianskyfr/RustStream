@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 bytes.workspace = true
 directories.workspace = true
+gilrs.workspace = true
 quinn.workspace = true
 ruststream-audio.workspace = true
 ruststream-capture.workspace = true

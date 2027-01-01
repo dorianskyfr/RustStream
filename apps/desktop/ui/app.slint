@@ -1060,12 +1060,17 @@ component SessionView inherits Rectangle {
     in property <int> remote-display;
     in property <bool> fullscreen;
     in property <bool> capture-paused;
+    // Relative-mouse mode (pointer locked to the stream, deltas sent).
+    in property <bool> relative-locked;
     in-out property <bool> show-stats;
     in property <bool> waiting;
     callback disconnect();
     callback toggle-fullscreen();
     callback select-display(int);
-    callback pointer(float, float);
+    // Pointer position in logical pixels inside the stream area, plus
+    // the area size: the Rust side normalises for absolute mode and
+    // computes deltas for relative (locked) mode.
+    callback pointer(float, float, float, float);
     callback button(int, bool);
     callback wheel(float, float);
     callback resume-capture();
@@ -1095,16 +1100,18 @@ component SessionView inherits Rectangle {
         width: img.width;
         height: img.height;
         // Once the remote cursor is drawn by the overlay, the local one
-        // would double it: hide it over the stream area.
-        mouse-cursor: root.cursor-visible ? none : default;
+        // would double it: hide it over the stream area. In relative
+        // (locked) mode the local cursor is always hidden: the remote
+        // cursor overlay is the only visible pointer.
+        mouse-cursor: root.cursor-visible || root.relative-locked ? none : default;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.move) {
-                root.pointer(self.mouse-x / self.width, self.mouse-y / self.height);
+                root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
             } else if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.up) {
                 if (root.capture-paused && e.kind == PointerEventKind.down) {
                     root.resume-capture();
                 }
-                root.pointer(self.mouse-x / self.width, self.mouse-y / self.height);
+                root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
                 root.button(
                     e.button == PointerEventButton.left ? 0
                         : e.button == PointerEventButton.right ? 1
@@ -1223,6 +1230,20 @@ component SessionView inherits Rectangle {
         }
     }
 
+    if root.relative-locked && !root.capture-paused: Rectangle {
+        y: root.height - 56px;
+        x: (root.width - self.width) / 2;
+        width: lock-hint.preferred-width + 28px;
+        height: 36px;
+        border-radius: 18px;
+        background: #16181dee;
+        lock-hint := Text {
+            text: "Souris verrouillée (mode relatif) — Ctrl+Alt+Maj+Q pour la libérer";
+            color: #e9ebef;
+            font-size: Theme.font-s;
+        }
+    }
+
     if root.show-stats: Rectangle {
         x: root.width - self.width - 12px;
         y: 64px;
@@ -1314,6 +1335,7 @@ export component AppWindow inherits Window {
     in property <int> remote-display;
     in property <bool> fullscreen;
     in property <bool> capture-paused;
+    in property <bool> relative-locked;
     in-out property <bool> show-stats;
 
     // Overlays
@@ -1345,7 +1367,7 @@ export component AppWindow inherits Window {
     callback toggle-fullscreen();
     callback select-display(int);
     callback dismiss-error();
-    callback stream-pointer(float, float);
+    callback stream-pointer(float, float, float, float);
     callback stream-button(int, bool);
     callback stream-wheel(float, float);
     callback resume-capture();
@@ -1510,12 +1532,13 @@ export component AppWindow inherits Window {
         remote-display: root.remote-display;
         fullscreen: root.fullscreen;
         capture-paused: root.capture-paused;
+        relative-locked: root.relative-locked;
         show-stats <=> root.show-stats;
         waiting: root.waiting-frame;
         disconnect => { root.disconnect(); }
         toggle-fullscreen => { root.toggle-fullscreen(); }
         select-display(i) => { root.select-display(i); }
-        pointer(x, y) => { root.stream-pointer(x, y); }
+        pointer(x, y, w, h) => { root.stream-pointer(x, y, w, h); }
         button(b, d) => { root.stream-button(b, d); }
         wheel(dx, dy) => { root.stream-wheel(dx, dy); }
         resume-capture => { root.resume-capture(); }

@@ -4,6 +4,9 @@
 //!   (`SendInput` on Windows) and tracks what is pressed, so that
 //!   [`Injector::release_all`] can always restore a clean state — on
 //!   disconnect, focus loss or error. No key can stay stuck on the host.
+//! * Host: [`gamepad`] applies gamepad snapshots to virtual Xbox 360 pads
+//!   through ViGEmBus when that driver is installed (never installed by
+//!   RustStream itself); otherwise gamepads degrade to a logged no-op.
 //! * Client (Windows): [`windows::KeyboardCapture`] captures hardware scan
 //!   codes with a low-level keyboard hook, only while a RustStream window is
 //!   in the foreground and a session is active.
@@ -15,6 +18,8 @@
 use std::collections::HashSet;
 
 pub use ruststream_protocol::{InputEvent, MouseButton};
+
+pub mod gamepad;
 
 #[cfg(windows)]
 pub mod windows;

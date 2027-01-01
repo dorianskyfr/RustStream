@@ -1,17 +1,23 @@
 //! RustStream session engine.
 //!
 //! * [`adapt`]: adaptive bitrate policy driven by the client's reports.
+//! * [`gamepad`]: client-side gamepad forwarding (gilrs polling, wire
+//!   mapping, send policy).
 //! * [`host`]: accepts authenticated connections, runs pairing, and streams
 //!   the desktop (capture → encode → datagrams) while injecting remote input.
 //! * [`client`]: connects to a host, reassembles and decodes video, forwards
 //!   local input.
+//! * [`relmouse`]: relative-mouse (pointer lock) state machine used by the
+//!   client UI.
 //! * [`settings`]: persisted preferences, saved computers and streaming
 //!   profiles.
 //! * [`AppContext`]: identity, trust store and paths shared by the UI and CLI.
 
 pub mod adapt;
 pub mod client;
+pub mod gamepad;
 pub mod host;
+pub mod relmouse;
 pub mod settings;
 
 use std::path::PathBuf;

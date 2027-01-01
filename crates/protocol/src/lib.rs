@@ -17,6 +17,9 @@
 //! * **Audio** — unreliable QUIC datagrams carrying one Opus frame each
 //!   ([`audio`]); loss is concealed by the decoder (PLC) after a short
 //!   jitter buffer, never retransmitted.
+//! * **Gamepad** — complete pad snapshots ([`gamepad`]) travel on the
+//!   control stream as `ControlMessage::GamepadState`: reliable and
+//!   self-replacing, so a button can never stay stuck on the host.
 //!
 //! Stream messages are encoded with `postcard` and framed with a little-endian
 //! `u32` length prefix ([`framing`]). Video datagrams use a fixed binary header
@@ -26,10 +29,12 @@ pub mod audio;
 pub mod control;
 pub mod cursor;
 pub mod framing;
+pub mod gamepad;
 pub mod input;
 pub mod video;
 
 pub use control::*;
+pub use gamepad::GamepadState;
 pub use input::*;
 
 /// Wire protocol version. Bump on any incompatible change to messages or framing.

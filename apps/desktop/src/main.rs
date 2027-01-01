@@ -22,6 +22,7 @@ use ruststream_core::network::discovery::{
     self, Beacon, DiscoveredHost, tokio_util_lite::CancelFlag,
 };
 use ruststream_core::protocol::{ABS_MAX, DisplayInfo, InputEvent, MouseButton, RejectReason};
+use ruststream_core::relmouse::RelativeMouse;
 use ruststream_core::security::{Fingerprint, ServerPolicy};
 use ruststream_core::settings::{
     Advanced, Profile, SavedComputer, Settings, Theme as ThemePref, parse_address, resolve,
@@ -102,6 +103,9 @@ struct ClientSession {
     /// Set when the user switches the remote display: reconnect afterwards.
     reconnect_display: Option<u32>,
     foreground: bool,
+    /// Relative-mouse (pointer lock) state machine; see
+    /// [`App::lock_pointer`].
+    relmouse: RelativeMouse,
     #[cfg(windows)]
     keyboard: Option<ruststream_input::windows::KeyboardCapture>,
 }
@@ -687,6 +691,7 @@ impl App {
             displays: Vec::new(),
             reconnect_display: None,
             foreground: true,
+            relmouse: RelativeMouse::new(),
             #[cfg(windows)]
             keyboard: None,
         });
@@ -899,6 +904,7 @@ impl App {
     }
 
     fn end_session_ui(&mut self) {
+        self.unlock_pointer();
         let ui = &self.ui;
         if ui.get_fullscreen() {
             ui.window().set_fullscreen(false);
@@ -924,11 +930,152 @@ impl App {
         }
     }
 
+    // ---------- Relative mouse (pointer lock) ----------
+
+    /// The streamed image's rectangle inside the window, in logical
+    /// pixels: the session view fills the window and the image is
+    /// letterboxed, exactly as the Slint layout computes it.
+    /// (Only consumed by the Windows pointer-lock helpers.)
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn stream_image_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let sf = self.ui.window().scale_factor().max(0.01);
+        let size = self.ui.window().size();
+        let (lw, lh) = (size.width as f32 / sf, size.height as f32 / sf);
+        let (sw, sh) = (
+            self.ui.get_stream_width() as f32,
+            self.ui.get_stream_height() as f32,
+        );
+        if sw < 1.0 || sh < 1.0 || lw < 1.0 || lh < 1.0 {
+            return None;
+        }
+        let fit = (lw / sw).min(lh / sh);
+        let (iw, ih) = (sw * fit, sh * fit);
+        Some(((lw - iw) / 2.0, (lh - ih) / 2.0, iw, ih))
+    }
+
+    /// The native window handle as an `isize` (Windows only), extracted
+    /// the same way as for the title-bar styling.
+    #[cfg(windows)]
+    fn hwnd(&self) -> Option<isize> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = self.ui.window().window_handle();
+        match handle.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(w)) => Some(w.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Engages relative-mouse mode: the local pointer is hidden (Slint
+    /// property), confined to the streamed image and centred; motion is
+    /// then forwarded as relative deltas. Release is the existing
+    /// escape chord (Ctrl+Alt+Shift+Q, via `keyboard_escape`), focus
+    /// loss, or the end of the session.
+    ///
+    /// On non-Windows builds there is no warp/confinement (the state
+    /// machine still runs, so deltas follow the pointer until it reaches
+    /// a window edge): the desktop app targets Windows, this is only a
+    /// development-build fallback.
+    fn lock_pointer(&mut self) {
+        let Some(c) = self.client.as_mut().filter(|c| c.connected) else {
+            return;
+        };
+        if c.relmouse.is_locked() {
+            return;
+        }
+        c.relmouse.lock();
+        self.ui.set_relative_locked(true);
+        #[cfg(windows)]
+        if let (Some(hwnd), Some((x, y, w, h))) = (self.hwnd(), self.stream_image_rect()) {
+            let sf = self.ui.window().scale_factor();
+            let p = |v: f32| (v * sf).round() as i32;
+            let _ = ruststream_input::windows::confine_cursor(hwnd, p(x), p(y), p(x + w), p(y + h));
+            let _ = ruststream_input::windows::warp_cursor(hwnd, p(x + w / 2.0), p(y + h / 2.0));
+        }
+    }
+
+    fn unlock_pointer(&mut self) {
+        if let Some(c) = self.client.as_mut() {
+            c.relmouse.unlock();
+        }
+        if self.ui.get_relative_locked() {
+            self.ui.set_relative_locked(false);
+        }
+        #[cfg(windows)]
+        ruststream_input::windows::release_cursor();
+    }
+
+    /// Warps the OS pointer back to the image centre after a relative
+    /// delta was sent (the state machine's contract: the warp's own
+    /// event lands on the centre and counts as no movement).
+    fn warp_pointer_to_centre(&self) {
+        #[cfg(windows)]
+        if let (Some(hwnd), Some((x, y, w, h))) = (self.hwnd(), self.stream_image_rect()) {
+            let sf = self.ui.window().scale_factor();
+            let p = |v: f32| (v * sf).round() as i32;
+            let _ = ruststream_input::windows::warp_cursor(hwnd, p(x + w / 2.0), p(y + h / 2.0));
+        }
+    }
+
+    /// Pointer motion over the stream area: `(x, y)` in logical pixels
+    /// inside the `w`×`h` image. Absolute mode forwards a normalised
+    /// position; relative mode forwards deltas (scaled to physical
+    /// pixels, the unit `SendInput` expects) and re-centres the pointer.
+    fn stream_pointer(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let locked = self
+            .client
+            .as_ref()
+            .is_some_and(|c| c.connected && c.relmouse.is_locked());
+        if locked {
+            let delta = self
+                .client
+                .as_mut()
+                .and_then(|c| c.relmouse.on_move(x, y, w, h));
+            if let Some((dx, dy)) = delta {
+                let sf = self.ui.window().scale_factor();
+                self.send_input(InputEvent::MouseMoveRel {
+                    dx: (dx as f32 * sf).round() as i32,
+                    dy: (dy as f32 * sf).round() as i32,
+                });
+                self.warp_pointer_to_centre();
+            }
+        } else {
+            let n = |v: f32, max: f32| -> u16 {
+                if max <= 1.0 || !v.is_finite() {
+                    return 0;
+                }
+                ((v / max).clamp(0.0, 1.0) * f32::from(ABS_MAX)).round() as u16
+            };
+            self.send_input(InputEvent::MouseMoveAbs {
+                x: n(x, w),
+                y: n(y, h),
+            });
+        }
+    }
+
+    /// Mouse buttons over the stream area. A press while capture is
+    /// active engages the pointer lock (the press itself is still
+    /// forwarded, like a click into the remote application).
+    fn stream_button(&mut self, b: i32, down: bool) {
+        let button = match b {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            3 => MouseButton::X1,
+            4 => MouseButton::X2,
+            _ => return,
+        };
+        if down && !self.ui.get_capture_paused() {
+            self.lock_pointer();
+        }
+        self.send_input(InputEvent::MouseButton { button, down });
+    }
+
     fn keyboard_escape(&mut self) {
         #[cfg(windows)]
         if let Some(k) = self.client.as_ref().and_then(|c| c.keyboard.as_ref()) {
             k.set_active(false);
         }
+        self.unlock_pointer();
         self.send_input(InputEvent::ReleaseAll);
         self.ui.set_capture_paused(true);
         if self.ui.get_fullscreen() {
@@ -958,6 +1105,7 @@ impl App {
             if lost_focus {
                 // Keys held while switching away must not stay pressed remotely.
                 self.send_input(InputEvent::ReleaseAll);
+                self.unlock_pointer();
             }
         }
         if n.is_multiple_of(8) {
@@ -1198,22 +1346,11 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_dismiss_error(|| {
         with_app(|a| a.ui.set_error_text(s("")));
     });
-    ui.on_stream_pointer(|x, y| {
-        with_app(|a| {
-            let n = |v: f32| (v.clamp(0.0, 1.0) * f32::from(ABS_MAX)).round() as u16;
-            a.send_input(InputEvent::MouseMoveAbs { x: n(x), y: n(y) });
-        });
+    ui.on_stream_pointer(|x, y, w, h| {
+        with_app(|a| a.stream_pointer(x, y, w, h));
     });
     ui.on_stream_button(|b, down| {
-        let button = match b {
-            0 => MouseButton::Left,
-            1 => MouseButton::Right,
-            2 => MouseButton::Middle,
-            3 => MouseButton::X1,
-            4 => MouseButton::X2,
-            _ => return,
-        };
-        with_app(|a| a.send_input(InputEvent::MouseButton { button, down }));
+        with_app(|a| a.stream_button(b, down));
     });
     ui.on_stream_wheel(|dx, dy| {
         // Slint reports 60 logical px per wheel line; Windows uses 120 units.

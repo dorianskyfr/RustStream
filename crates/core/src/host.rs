@@ -10,6 +10,10 @@
 //! * `rs-host-audio` (OS thread, only when audio was negotiated): WASAPI
 //!   loopback capture → Opus encode → `send_datagram`. Its failure never
 //!   ends the session.
+//! * `rs-host-gamepad` (OS thread): applies the client's gamepad
+//!   snapshots to virtual pads (ViGEmBus when installed). The blocking
+//!   plug-in calls stay off the async session loop; its failure never
+//!   ends the session.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -19,6 +23,7 @@ use std::time::{Duration, Instant};
 use ruststream_capture::{CaptureError, DisplayDesc, FrameSource, TestPattern, target_size};
 pub use ruststream_codec::EncoderPreference;
 use ruststream_codec::{EncodeOutcome, EncoderSettings, VideoEncoder};
+use ruststream_input::gamepad::{GamepadSink, NullGamepadSink, host_gamepad_sink};
 use ruststream_input::{InjectBackend, Injector, NullBackend};
 use ruststream_network::stream::{recv_msg, send_msg};
 use ruststream_network::transport::{self, close_code};
@@ -661,6 +666,16 @@ async fn run_session(
     // Input.
     let (injector, geometry) = make_injector(shared.cfg.input, opened.selected.as_ref());
     let input = tokio::spawn(input_loop(conn.clone(), injector));
+    // Gamepads: snapshots arrive on the control stream but are applied
+    // by a dedicated thread — plugging a virtual pad in can block
+    // briefly (ViGEm `wait_ready`), which must not stall this loop. In
+    // view-only mode the sink discards everything.
+    let (pad_tx, pad_rx) = std::sync::mpsc::channel::<PadMsg>();
+    let pad_input_mode = shared.cfg.input;
+    let gamepad = std::thread::Builder::new()
+        .name("rs-host-gamepad".into())
+        .spawn(move || gamepad_loop(pad_input_mode, pad_rx))
+        .map_err(|e| CoreError::Other(format!("cannot spawn gamepad thread: {e}")))?;
     // Video.
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
@@ -730,6 +745,12 @@ async fn run_session(
                         bitrate_target.store(event.target_kbps, Ordering::Release);
                     }
                 }
+                Some(ControlMessage::GamepadState(state)) => {
+                    let _ = pad_tx.send(PadMsg::State(state));
+                }
+                Some(ControlMessage::GamepadRemoved { slot }) => {
+                    let _ = pad_tx.send(PadMsg::Removed(slot));
+                }
                 Some(ControlMessage::Goodbye { .. }) => break "client disconnected".to_string(),
                 Some(other) => tracing::debug!(?other, "ignored control message"),
                 None => break "control stream closed".to_string(),
@@ -780,12 +801,16 @@ async fn run_session(
 
     stop.store(true, Ordering::Release);
     drop(ctl_tx);
+    // Closing the gamepad channel ends its thread, which neutralises and
+    // unplugs every virtual pad (see `gamepad_loop`).
+    drop(pad_tx);
     let _ = timeout(Duration::from_millis(200), writer).await;
     conn.close(close_code::NORMAL.into(), b"session ended");
     reader.abort();
     // Aborting the input task drops the injector, which releases every key.
     input.abort();
     let _ = input.await;
+    let _ = tokio::task::spawn_blocking(move || gamepad.join()).await;
     let _ = tokio::task::spawn_blocking(move || video.join()).await;
     if let Some(audio) = audio {
         let _ = tokio::task::spawn_blocking(move || audio.join()).await;
@@ -850,6 +875,31 @@ fn audio_loop(conn: Connection, stop: Arc<AtomicBool>) {
             tracing::warn!(error = %e, "audio capture ended; session continues without audio");
         }
     }
+}
+
+/// One gamepad instruction for the `rs-host-gamepad` thread.
+enum PadMsg {
+    State(ruststream_protocol::GamepadState),
+    Removed(u8),
+}
+
+/// Applies gamepad snapshots on the `rs-host-gamepad` thread. The sink
+/// is created here (connecting to ViGEmBus may block briefly) and
+/// released when the channel closes — i.e. at the end of the session —
+/// which neutralises and unplugs every virtual pad. In view-only mode
+/// the sink is a no-op. A sink problem can never escape this thread.
+fn gamepad_loop(mode: InputMode, rx: std::sync::mpsc::Receiver<PadMsg>) {
+    let mut sink: Box<dyn GamepadSink> = match mode {
+        InputMode::Inject => host_gamepad_sink(),
+        InputMode::Ignore => Box::new(NullGamepadSink),
+    };
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            PadMsg::State(state) => sink.apply(&state),
+            PadMsg::Removed(slot) => sink.remove(slot),
+        }
+    }
+    sink.release_all();
 }
 
 async fn input_loop(conn: Connection, mut injector: Injector) {
