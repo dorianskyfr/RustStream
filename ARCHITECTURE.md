@@ -69,7 +69,7 @@ Chaque pair utilise **deux sockets** : un socket UDP éphémère de rendez-vous 
 Flux :
 
 1. L'hôte envoie `Register{code, empreinte, candidats}` ; le relais répond `Registered{token}` ; l'hôte envoie `Bind{token, Host}` depuis son socket QUIC.
-2. Le client envoie `Join{code, candidats}` ; le relais répond `Joined{token}` + `Introduce{adresse QUIC observée de l'hôte, ses candidats}` et notifie l'hôte (`Introduce{candidats du client}`). Le client envoie `Bind{token, Client}` ; le relais retransmet à l'hôte l'adresse QUIC observée du client.
+2. Le client envoie `Join{code, empreinte du client, candidats}` ; le relais répond `Joined{token}` + `Introduce{adresse QUIC observée de l'hôte, ses candidats}` et notifie l'hôte (`Introduce{candidats du client}`). Le client envoie `Bind{token, Client}` ; le relais retransmet à l'hôte l'adresse QUIC observée du client. L'empreinte du client ne sert qu'à la reprise d'emplacement après reconnexion (même appareil, nouvelle adresse de rendez-vous : emplacement repris, ancienne adresse QUIC oubliée ; tout autre appareil est refusé) — elle n'authentifie rien.
 3. Le client ouvre sa connexion QUIC **vers l'adresse du relais** : le relais transfère les paquets entre les deux adresses QUIC liées (table par code, expiration 120 s renouvelée par le trafic, plafonds : 4 096 octets/paquet, 30 000 paquets/s et 25 Mo/s par session). L'hôte accepte la connexion comme une connexion ordinaire — son pair est l'adresse du relais — et la session (TLS, appairage, flux) est strictement identique au cas direct.
 4. **Perforation NAT** (en parallèle, avant tout `Hello`) : le client tente une connexion QUIC directe vers l'adresse publique observée de l'hôte puis ses candidats déclarés (plan d'essais pur et testé : adresse observée d'abord, candidats du même LAN apparent ensuite ; fenêtre de 6 s, un essai toutes les 1,2 s). L'hôte, dès l'introduction, lance une connexion-sonde vers l'adresse observée du client pour ouvrir le mapping de son propre NAT (l'endpoint du client est dual : il peut recevoir cette sonde, qu'il refuse — seuls ses paquets comptent). Si une connexion directe **initiée par le client** aboutit dans la fenêtre, la connexion relayée est fermée et la session démarre sur la directe ; sinon elle reste relayée. Le choix du chemin a lieu entièrement avant la poignée de main de session : ni `host.rs` ni le reste de `client.rs` ne savent quel chemin a gagné.
 
@@ -81,6 +81,20 @@ Limites du mécanisme, assumées et documentées :
 - Le code de session (30 bits) est un identifiant de rendez-vous, pas un authentifiant : voir SECURITY.md.
 
 **État de validation** : logique pure testée unitairement (codes, messages, table du relais, plan de perforation), binaires compilés, **aucun essai réseau réel** — ni en boucle locale (UDP bloqué dans la VM de développement du 2027-01-01) ni par Internet. Validation à faire : deux machines + un relais sur VPS (voir PROGRESS.md).
+
+## Reconnexion automatique (phase 5, partie B)
+
+Le client est supervisé (`client::supervise`) : il exécute des tentatives de session et classe la fin de chacune — déconnexion de l'utilisateur, fin décidée par l'hôte (`Goodbye`, fermeture propre), erreur fatale (refus, incohérence d'appairage, échec local), ou **perte réseau**. Seule la perte réseau d'une session *déjà établie* déclenche la reconnexion ; un premier échec de connexion est rapporté immédiatement, comme avant.
+
+Flux de reprise :
+
+1. La politique pure (`crates/core/src/reconnect.rs`, testée unitairement) accorde des délais de backoff exponentiel (1 s → ×2 → plafond 30 s, jitter ±20 % déterministe par graine) dans une fenêtre totale d'indisponibilité de 5 minutes ; une session restée stable ≥ 60 s réinitialise entièrement la fenêtre et les délais.
+2. Entre les tentatives, le superviseur coupe les files d'entrée : tout événement arrivé pendant la coupure est **abandonné** (purge), jamais rejoué. La nouvelle session commence par un `ReleaseAll` ; les manettes renvoient des instantanés complets ; la vidéo repart d'une image clé demandée dès la reprise (le client démarre toujours en attente d'image clé).
+3. La tentative rejoue le plan d'origine : connexion directe, ou rendez-vous relais avec le **même code de session** — côté relais, le client reprend son emplacement par son empreinte (voir ci-dessus) et se re-`Bind` depuis son nouveau socket QUIC ; côté hôte, la boucle d'acceptation n'a jamais cessé d'écouter et le verrou « une session à la fois » est libéré à la fin de chaque session.
+4. L'authentification est celle d'une connexion ordinaire : appareil connu épinglé (client) et de confiance (hôte) → aucune cérémonie ; un appareil qui s'était appairé pendant la tentative précédente est épinglé par le superviseur pour les suivantes. Cas transitoire assumé : l'hôte peut ne pas avoir encore détecté la mort de l'ancienne session (timeout d'inactivité QUIC de 10 s) et refuser la première tentative par `Busy` — ce refus est classé « perte » et retenté, pas fatal.
+5. L'utilisateur peut annuler à tout moment : la déconnexion interrompt immédiatement un backoff en cours. L'UI reçoit `Reconnecting{tentative, délai, raison}` (bandeau sur la session gelée, qui n'est pas détruite) puis `Reconnected` juste après le `Connected` de la nouvelle session ; un seul `Disconnected` final est émis, quand tout est vraiment terminé.
+
+**État de validation** : politique de backoff testée unitairement (6 tests) et logique de table du relais étendue testée (reprise d'emplacement) ; l'orchestration compile et ses chemins non réseau sont relus, mais **aucune reconnexion réelle n'a été exercée** — ni en boucle locale (UDP bloqué dans la VM du 2027-01-01) ni entre deux PC. Validation à faire : couper le réseau (ou le processus hôte) en pleine session, en direct et en relayé, et vérifier reprise, purge des entrées et abandon après 5 minutes.
 
 ## Pipeline vidéo (état actuel)
 
