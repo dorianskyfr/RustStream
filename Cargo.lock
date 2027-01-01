@@ -4324,7 +4324,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-audio"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "opus",
  "ruststream-protocol",
@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-capture"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "thiserror 2.0.30",
  "tracing",
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-cli"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "anyhow",
  "ruststream-capture",
@@ -4357,7 +4357,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-codec"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "openh264",
  "thiserror 2.0.30",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-core"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "bytes",
  "directories",
@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-desktop"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "anyhow",
  "raw-window-handle",
@@ -4411,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-input"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "ruststream-protocol",
  "thiserror 2.0.30",
@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-network"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "bytes",
  "postcard",
@@ -4439,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-platform-windows"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "ruststream-security",
  "serde",
@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-protocol"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "bytes",
  "postcard",
@@ -4459,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-relay"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "ruststream-protocol",
  "tokio",
@@ -4469,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-security"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "rcgen",
  "rustls",
@@ -4483,7 +4483,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-telemetry"
-version = "1.0.0-rc2"
+version = "1.0.0-rc3"
 dependencies = [
  "serde",
 ]

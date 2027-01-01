@@ -224,7 +224,8 @@ component ComputerTile {
                     icon-size: 20px;
                     label: "Options de " + root.item.name;
                     width: 54px;
-                    clicked => { menu.show(); }
+                    // Open on press, not on release: see Button.pressed.
+                    pressed => { menu.show(); }
                 }
             }
         }
@@ -340,10 +341,16 @@ component ComputerPicker {
     }
     ta := TouchArea {
         mouse-cursor: root.has ? pointer : default;
-        clicked => {
-            fs.focus();
-            if (root.has) { popup.show(); }
+        // Open on press, not on release (clicked): a PopupWindow opened
+        // from `clicked` races its close-on-click-outside handling and
+        // the first click appears to do nothing.
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                fs.focus();
+                if (root.has) { popup.show(); }
+            }
         }
+        clicked => { fs.focus(); }
     }
     fs := FocusScope {
         key-pressed(event) => {

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc3] - 2027-01-01
+
+Third release candidate: same feature set as rc2, one interface fix.
+
+### Fixed
+- Desktop menus (a computer tile's "…" menu, the computer picker
+  dropdown) needed two clicks to open: they were shown from the
+  trigger's `clicked` callback, which fires on pointer *release* and
+  races the popup's close-on-click-outside handling, so the first
+  click was absorbed. Both triggers now open the popup on pointer
+  *press* (`Button` gained a `pressed` callback for this). Reported
+  from a hands-on test of rc2; the fix is verified by CI compilation
+  and awaits a hands-on retest.
+
 ## [1.0.0-rc2] - 2027-01-01
 
 Second release candidate: same feature set as rc1; the rc1 tag pointed

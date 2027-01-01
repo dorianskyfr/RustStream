@@ -186,6 +186,11 @@ export component Button {
     // Accessible name for icon-only buttons.
     in property <string> label;
     callback clicked;
+    // Fires on pointer *press* (clicked fires on release). For triggers
+    // that open a PopupWindow, use this: a popup opened from `clicked`
+    // races the popup's own close-on-click-outside handling and the
+    // first click appears to do nothing.
+    callback pressed;
 
     min-height: 36px;
     horizontal-stretch: 0;
@@ -238,6 +243,11 @@ export component Button {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (root.enabled && e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.pressed();
+            }
+        }
         clicked => { fs.focus(); root.clicked(); }
     }
     fs := FocusScope {
