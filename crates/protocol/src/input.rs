@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::gamepad::GamepadState;
+
 /// Absolute coordinates are normalised to `0..=ABS_MAX` over the streamed
 /// display, independently of the client window size.
 pub const ABS_MAX: u16 = u16::MAX;
@@ -49,6 +51,23 @@ pub enum InputEvent {
     /// Release every key and button the client believes is pressed. Sent when
     /// the client window loses focus; the host also does it on disconnect.
     ReleaseAll,
+    /// A local gamepad snapshot, queued through the same client-side input
+    /// channel as every other event. The session's input forwarder routes
+    /// these two variants onto the **control** stream as
+    /// `ControlMessage::GamepadState` / `GamepadRemoved` — pad state is
+    /// session state, not part of the low-latency input stream — so they
+    /// never actually travel on this stream and the host's injector never
+    /// sees them.
+    ///
+    /// Appended at the end of the enum so the postcard indices of every
+    /// existing variant are unchanged (same reasoning as the additive
+    /// `ControlMessage` variants).
+    GamepadState(GamepadState),
+    /// The local gamepad in `slot` was disconnected; routed like
+    /// [`InputEvent::GamepadState`].
+    GamepadRemoved {
+        slot: u8,
+    },
 }
 
 impl InputEvent {

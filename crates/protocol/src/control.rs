@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::gamepad::GamepadState;
 use crate::{MAX_MESSAGE_SIZE, MAX_NAME_LEN, PROTOCOL_VERSION, ProtocolError};
 
 /// Largest frame dimension accepted on the wire (covers 8K).
@@ -203,6 +204,23 @@ pub enum ControlMessage {
         hotspot_y: u32,
         rgba: Vec<u8>,
     },
+    /// Client → host: complete snapshot of one local gamepad (see
+    /// [`crate::gamepad`]). Sent on change (and as a heartbeat), never as
+    /// deltas, so the host's virtual pad always mirrors the newest state.
+    ///
+    /// Appended at the end of the enum, like `CursorShape`, so the
+    /// postcard indices of every existing variant are unchanged and
+    /// `PROTOCOL_VERSION` is not bumped: the message is purely additive
+    /// and pre-1.0 peers are always upgraded together.
+    GamepadState(GamepadState),
+    /// Client → host: the gamepad in `slot` was disconnected. The host
+    /// applies a neutral state and unplugs the virtual pad.
+    ///
+    /// Appended at the end of the enum; see `GamepadState` above for the
+    /// versioning reasoning.
+    GamepadRemoved {
+        slot: u8,
+    },
 }
 
 fn check_name(name: &str) -> Result<(), ProtocolError> {
@@ -323,6 +341,14 @@ impl ControlMessage {
                     return Err(ProtocolError::Malformed("cursor shape too large"));
                 }
                 Ok(())
+            }
+            Self::GamepadState(s) => s.validate(),
+            Self::GamepadRemoved { slot } => {
+                if *slot >= crate::gamepad::MAX_GAMEPADS {
+                    Err(ProtocolError::Malformed("gamepad slot out of range"))
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }

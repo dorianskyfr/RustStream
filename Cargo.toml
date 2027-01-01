@@ -39,6 +39,7 @@ ruststream-core = { path = "crates/core" }
 anyhow = "1"
 bytes = "1"
 directories = "6"
+gilrs = "0.11"
 openh264 = "0.9"
 opus = "0.3"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
@@ -55,6 +56,7 @@ socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 tracing = "0.1"
+vigem-client = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows = "0.62"
 windows-core = "0.62"

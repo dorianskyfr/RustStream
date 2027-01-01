@@ -5,6 +5,10 @@
 //! * `rs-client-audio` (OS thread, only when audio was negotiated) drains
 //!   the audio jitter buffer through the Opus decoder into the default
 //!   render device. Its failure never ends the session.
+//! * `rs-client-gamepad` (OS thread) polls local gamepads and queues
+//!   snapshots into the input channel; the input forwarder routes them
+//!   onto the control stream (pad state is session state, not input
+//!   stream traffic). Its failure never ends the session.
 //! * `rs-client-decode` (OS thread) decodes frames and hands RGBA pictures to
 //!   the frame callback. Its input queue is tiny (3 frames): if decoding falls
 //!   behind, frames are dropped and a keyframe is requested rather than
@@ -170,9 +174,19 @@ pub fn start(
 ) -> ClientHandle {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let input_sender = InputSender(input_tx.clone());
     rt.spawn(async move {
         let ev = events.clone();
-        let result = session(identity, cfg, events, on_frame, input_rx, cmd_rx).await;
+        let result = session(
+            identity,
+            cfg,
+            events,
+            on_frame,
+            input_rx,
+            cmd_rx,
+            input_sender,
+        )
+        .await;
         let (reason, error, rejected) = match result {
             Ok(r) => (r, false, None),
             Err(CoreError::Rejected(r)) => (r.to_string(), true, Some(r)),
@@ -212,6 +226,7 @@ async fn session(
     on_frame: FrameCallback,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    input_sender: InputSender,
 ) -> Result<String> {
     let _ = events.send(ClientEvent::Connecting);
     let endpoint = transport::client_endpoint()?;
@@ -333,17 +348,9 @@ async fn session(
         newly_paired,
     });
 
-    // Input forwarder.
-    let mut uni = conn.open_uni().await.map_err(NetError::from)?;
-    let input_task = tokio::spawn(async move {
-        while let Some(ev) = input_rx.recv().await {
-            if send_msg(&mut uni, &ev).await.is_err() {
-                break;
-            }
-        }
-        let _ = uni.finish();
-    });
-    // Control writer / reader.
+    // Control writer / reader. The channel is created before the input
+    // forwarder because gamepad events queued on the input channel are
+    // routed through it (see below).
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let writer = tokio::spawn(async move {
         while let Some(m) = ctl_rx.recv().await {
@@ -353,6 +360,34 @@ async fn session(
         }
         let _ = send.finish();
     });
+    // Input forwarder. Gamepad snapshots arrive on this same channel
+    // (queued by the UI and by the gamepad thread through
+    // `ClientHandle::send_input`) but are *not* input-stream traffic:
+    // they are translated to control messages here, so the host applies
+    // them through its control dispatch and they never reach the input
+    // injector.
+    let mut uni = conn.open_uni().await.map_err(NetError::from)?;
+    let input_task = {
+        let ctl_tx = ctl_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = input_rx.recv().await {
+                match ev {
+                    InputEvent::GamepadState(s) => {
+                        let _ = ctl_tx.send(ControlMessage::GamepadState(s));
+                    }
+                    InputEvent::GamepadRemoved { slot } => {
+                        let _ = ctl_tx.send(ControlMessage::GamepadRemoved { slot });
+                    }
+                    ev => {
+                        if send_msg(&mut uni, &ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = uni.finish();
+        })
+    };
     // Decoder thread.
     let stats = Arc::new(Mutex::new(StatsState {
         width: params.width,
@@ -393,6 +428,12 @@ async fn session(
     } else {
         None
     };
+
+    // Gamepads: polled on their own thread, forwarded through the input
+    // channel like every other local input source. Best-effort — no pad
+    // (or no gamepad support at all) is a normal situation.
+    let gamepad_stop = Arc::new(AtomicBool::new(false));
+    let gamepad = crate::gamepad::spawn_gamepad_thread(input_sender, gamepad_stop.clone());
 
     let mut reasm = Reassembler::new(4);
     let mut awaiting_key = true;
@@ -550,6 +591,10 @@ async fn session(
 
     drop(dec_tx);
     drop(ctl_tx);
+    gamepad_stop.store(true, Ordering::Release);
+    if let Some(gamepad) = gamepad {
+        let _ = tokio::task::spawn_blocking(move || gamepad.join()).await;
+    }
     let _ = timeout(Duration::from_millis(200), writer).await;
     input_task.abort();
     reader.abort();
