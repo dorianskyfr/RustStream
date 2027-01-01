@@ -1105,6 +1105,10 @@ component SessionView inherits Rectangle {
     in property <bool> relative-locked;
     in-out property <bool> show-stats;
     in property <bool> waiting;
+    // Automatic reconnection banner (the frozen last frame stays
+    // behind it; the session view is not torn down).
+    in property <bool> reconnecting;
+    in property <string> reconnecting-text;
     callback disconnect();
     callback toggle-fullscreen();
     callback select-display(int);
@@ -1198,6 +1202,23 @@ component SessionView inherits Rectangle {
         }
         Text {
             text: "En attente de l'image…";
+            color: #c8ccd4;
+            font-size: Theme.font-m;
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.reconnecting: VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        Spinner {
+            indeterminate: true;
+            width: 32px;
+            height: 32px;
+            x: (parent.width - self.width) / 2;
+        }
+        Text {
+            text: root.reconnecting-text;
             color: #c8ccd4;
             font-size: Theme.font-m;
             horizontal-alignment: center;
@@ -1362,6 +1383,10 @@ export component AppWindow inherits Window {
     // Session
     in property <bool> in-session;
     in property <bool> waiting-frame;
+    // Automatic reconnection in progress (session kept on screen, the
+    // last frame stays up behind the banner).
+    in property <bool> reconnecting;
+    in property <string> reconnecting-text;
     in property <image> frame;
     in property <int> stream-width: 16;
     in property <int> stream-height: 9;
@@ -1586,6 +1611,8 @@ export component AppWindow inherits Window {
         relative-locked: root.relative-locked;
         show-stats <=> root.show-stats;
         waiting: root.waiting-frame;
+        reconnecting: root.reconnecting;
+        reconnecting-text: root.reconnecting-text;
         disconnect => { root.disconnect(); }
         toggle-fullscreen => { root.toggle-fullscreen(); }
         select-display(i) => { root.select-display(i); }

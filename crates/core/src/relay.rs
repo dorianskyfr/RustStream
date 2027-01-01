@@ -241,6 +241,11 @@ pub async fn connect_via_relay(
     let own = local_candidates(endpoint.local_addr()?, relay);
     let join = RendezvousMessage::Join {
         code: code.to_bytes(),
+        // Lets the relay recognise this device when it rejoins after a
+        // reconnect (new rendezvous socket, new source address) and
+        // hand its client slot back — see `Table::join`. Public
+        // information; the session's authentication is unchanged.
+        client_fingerprint: identity.fingerprint().0,
         candidates: own.iter().map(|a| (*a).into()).collect(),
     };
 
