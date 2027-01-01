@@ -27,6 +27,13 @@ pub struct OpenH264Encoder {
     yuv: YUVBuffer,
     width: u32,
     height: u32,
+    /// Kept so a bitrate change can recreate the encoder with the exact
+    /// same configuration (see `set_bitrate`).
+    fps: u32,
+    bitrate_kbps: u32,
+    /// Set when the encoder instance was recreated: the next frame must
+    /// be a keyframe, the previous instance's references are gone.
+    force_next_keyframe: bool,
 }
 
 impl std::fmt::Debug for OpenH264Encoder {
@@ -45,30 +52,38 @@ fn check_dims(width: u32, height: u32) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// Builds an encoder with the session's low-latency configuration at the
+/// given frame rate and bitrate. Factored out because a bitrate change
+/// recreates the encoder through this exact same path.
+fn build_encoder(fps: u32, bitrate_kbps: u32) -> Result<Encoder, CodecError> {
+    let config = EncoderConfig::new()
+        .usage_type(UsageType::CameraVideoRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(bitrate_kbps.saturating_mul(1000)))
+        .max_frame_rate(FrameRate::from_hz(fps as f32))
+        // Keyframes only on demand (session start, loss recovery): periodic
+        // IDR frames cause bitrate spikes, hence latency spikes.
+        .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+        // Keep a steady cadence; dropping frames is the pipeline's decision.
+        .skip_frames(false)
+        .scene_change_detect(false)
+        .background_detection(false)
+        .complexity(Complexity::Low)
+        .num_threads(0);
+    Encoder::with_api_config(OpenH264API::from_source(), config).map_err(backend)
+}
+
 impl OpenH264Encoder {
     pub fn new(s: EncoderSettings) -> Result<Self, CodecError> {
         check_dims(s.width, s.height)?;
-        let config = EncoderConfig::new()
-            .usage_type(UsageType::CameraVideoRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .bitrate(BitRate::from_bps(s.bitrate_kbps.saturating_mul(1000)))
-            .max_frame_rate(FrameRate::from_hz(s.fps as f32))
-            // Keyframes only on demand (session start, loss recovery): periodic
-            // IDR frames cause bitrate spikes, hence latency spikes.
-            .intra_frame_period(IntraFramePeriod::from_num_frames(0))
-            // Keep a steady cadence; dropping frames is the pipeline's decision.
-            .skip_frames(false)
-            .scene_change_detect(false)
-            .background_detection(false)
-            .complexity(Complexity::Low)
-            .num_threads(0);
-        let encoder =
-            Encoder::with_api_config(OpenH264API::from_source(), config).map_err(backend)?;
         Ok(Self {
-            encoder,
+            encoder: build_encoder(s.fps, s.bitrate_kbps)?,
             yuv: YUVBuffer::new(s.width as usize, s.height as usize),
             width: s.width,
             height: s.height,
+            fps: s.fps,
+            bitrate_kbps: s.bitrate_kbps,
+            force_next_keyframe: false,
         })
     }
 }
@@ -80,6 +95,27 @@ impl VideoEncoder for OpenH264Encoder {
             codec: Codec::H264,
             hardware: false,
         }
+    }
+
+    fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), CodecError> {
+        if bitrate_kbps == 0 || bitrate_kbps.checked_mul(1000).is_none() {
+            return Err(CodecError::InvalidFrame(
+                "bitrate must be positive and fit in u32 bps",
+            ));
+        }
+        if bitrate_kbps == self.bitrate_kbps {
+            return Ok(());
+        }
+        // The `openh264` crate exposes no live retune of a running
+        // encoder, so the encoder is recreated with the same
+        // configuration and the new rate. The recreation stays internal
+        // to this backend; the next frame is forced to be a keyframe
+        // because the decoder's reference chain belongs to the previous
+        // instance.
+        self.encoder = build_encoder(self.fps, bitrate_kbps)?;
+        self.bitrate_kbps = bitrate_kbps;
+        self.force_next_keyframe = true;
+        Ok(())
     }
 
     fn encode(
@@ -96,7 +132,8 @@ impl VideoEncoder for OpenH264Encoder {
                 "buffer size does not match dimensions",
             ));
         }
-        let mut force = force_keyframe;
+        let mut force = force_keyframe || self.force_next_keyframe;
+        self.force_next_keyframe = false;
         if (width, height) != (self.width, self.height) {
             self.yuv = YUVBuffer::new(width as usize, height as usize);
             self.width = width;
@@ -234,6 +271,43 @@ mod tests {
             .encode(&frame(128, 64, 2), 128, 64, false, &mut bits)
             .expect("encode");
         assert_eq!(o, EncodeOutcome::Encoded { keyframe: true });
+    }
+
+    #[test]
+    fn set_bitrate_recreates_and_forces_keyframe() {
+        let mut enc = OpenH264Encoder::new(settings(64, 64)).expect("encoder");
+        let mut dec = OpenH264Decoder::new().expect("decoder");
+        let mut bits = Vec::new();
+        let mut rgba = Vec::new();
+        enc.encode(&frame(64, 64, 0), 64, 64, false, &mut bits)
+            .expect("encode");
+        assert_eq!(
+            dec.decode(&bits, &mut rgba).expect("decode"),
+            Some((64, 64))
+        );
+        // Same rate is a no-op: the next frame stays a P frame.
+        enc.set_bitrate(5_000).expect("same bitrate is a no-op");
+        let o = enc
+            .encode(&frame(64, 64, 1), 64, 64, false, &mut bits)
+            .expect("encode");
+        assert_eq!(o, EncodeOutcome::Encoded { keyframe: false });
+        // A real change recreates the encoder: the next frame is a
+        // keyframe and the stream stays decodable end to end.
+        enc.set_bitrate(2_000).expect("set bitrate");
+        let o = enc
+            .encode(&frame(64, 64, 2), 64, 64, false, &mut bits)
+            .expect("encode");
+        assert_eq!(o, EncodeOutcome::Encoded { keyframe: true });
+        assert_eq!(
+            dec.decode(&bits, &mut rgba).expect("decode"),
+            Some((64, 64))
+        );
+        // And encoding continues normally afterwards.
+        let o = enc
+            .encode(&frame(64, 64, 3), 64, 64, false, &mut bits)
+            .expect("encode");
+        assert_eq!(o, EncodeOutcome::Encoded { keyframe: false });
+        assert!(enc.set_bitrate(0).is_err());
     }
 
     #[test]

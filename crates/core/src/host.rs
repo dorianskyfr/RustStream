@@ -9,7 +9,7 @@
 //!   key and button.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use ruststream_telemetry::{RateMeter, Summary, Window};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
+use crate::adapt::{BitrateController, ClientSample};
 use crate::{AppContext, CoreError, Result, unix_micros};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,7 +92,12 @@ pub struct HostStats {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// Measured output rate over the last second.
     pub bitrate_mbps: f64,
+    /// Encoder bitrate currently applied, after adaptation (kbps). The
+    /// negotiated value in `SessionParams` is the ceiling; this is what
+    /// the encoder is actually running at.
+    pub bitrate_kbps: u32,
     pub encode_us: Summary,
     pub rtt_ms: f64,
 }
@@ -529,6 +535,8 @@ enum VideoEvent {
         fps: f64,
         bitrate_mbps: f64,
         encode_us: Summary,
+        /// Encoder bitrate applied by the video thread (after adaptation).
+        bitrate_kbps: u32,
     },
     Fatal(String),
 }
@@ -647,6 +655,11 @@ async fn run_session(
     // Video.
     let stop = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
+    // Adaptive bitrate: the negotiated bitrate is a ceiling. The session
+    // loop steers the target from the client's reports (see
+    // `crate::adapt`); the video thread applies it to the encoder.
+    let mut bitrate_ctl = BitrateController::new(params.bitrate_kbps, u32::from(fps));
+    let bitrate_target = Arc::new(AtomicU32::new(params.bitrate_kbps));
     let (video_tx, mut video_rx) = mpsc::unbounded_channel();
     let video = {
         let ctx = VideoCtx {
@@ -656,6 +669,7 @@ async fn run_session(
             params,
             max_width: req.max_width,
             max_height: req.max_height,
+            bitrate: bitrate_target.clone(),
             stop: stop.clone(),
             keyframe: keyframe.clone(),
             events: video_tx,
@@ -672,8 +686,22 @@ async fn run_session(
                 Some(ControlMessage::Ping { nonce }) => {
                     let _ = ctl_tx.send(ControlMessage::Pong { nonce });
                 }
-                Some(ControlMessage::ClientReport { frames_dropped, .. }) => {
-                    tracing::trace!(frames_dropped, "client report");
+                Some(ControlMessage::ClientReport { frames_decoded, frames_dropped, decode_us_p50 }) => {
+                    let sample = ClientSample {
+                        frames_decoded,
+                        frames_dropped,
+                        decode_us_p50,
+                        rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
+                    };
+                    if let Some(event) = bitrate_ctl.observe(sample, Instant::now()) {
+                        tracing::info!(
+                            target_kbps = event.target_kbps,
+                            reason = ?event.reason,
+                            ceiling_kbps = bitrate_ctl.ceiling_kbps(),
+                            "adaptive bitrate: new encoder target"
+                        );
+                        bitrate_target.store(event.target_kbps, Ordering::Release);
+                    }
                 }
                 Some(ControlMessage::Goodbye { .. }) => break "client disconnected".to_string(),
                 Some(other) => tracing::debug!(?other, "ignored control message"),
@@ -701,12 +729,13 @@ async fn run_session(
                         tracing::debug!("cursor shape dropped: fails wire validation");
                     }
                 }
-                Some(VideoEvent::Stats { width, height, fps, bitrate_mbps, encode_us }) => {
+                Some(VideoEvent::Stats { width, height, fps, bitrate_mbps, encode_us, bitrate_kbps }) => {
                     shared.emit(HostEvent::Stats(HostStats {
                         width,
                         height,
                         fps,
                         bitrate_mbps,
+                        bitrate_kbps,
                         encode_us,
                         rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
                     }));
@@ -772,6 +801,9 @@ struct VideoCtx {
     /// on that axis), reapplied whenever the source size changes.
     max_width: u32,
     max_height: u32,
+    /// Adaptive-bitrate target (kbps) steered by the session loop; the
+    /// video thread applies it to the encoder when it changes.
+    bitrate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<VideoEvent>,
@@ -810,6 +842,11 @@ fn video_loop(mut c: VideoCtx) {
     let mut src_size = c.source.size();
     let mut scaled: Vec<u8> = Vec::new();
     let mut capture_errors = 0u32;
+    // Bitrate currently applied to the encoder, and whether the encoder
+    // already refused a live retune (then the session stays at the
+    // negotiated bitrate and this is not retried every frame).
+    let mut applied_kbps = c.params.bitrate_kbps;
+    let mut bitrate_unsupported = false;
 
     while !c.stop.load(Ordering::Acquire) {
         if c.keyframe.swap(false, Ordering::AcqRel) {
@@ -912,6 +949,33 @@ fn video_loop(mut c: VideoCtx) {
         } else {
             (frame.data, frame.width, frame.height)
         };
+        // Adaptive bitrate: apply a new target before encoding this
+        // frame. If the backend answers an error (unsupported retune),
+        // it is logged once and the session keeps the negotiated
+        // bitrate — never a fatal error, never a silent pretend-success.
+        // No host-side keyframe is forced here: a backend that had to
+        // recreate itself to apply the change forces one internally
+        // (OpenH264), a live CODECAPI retune needs none (Media
+        // Foundation).
+        if !bitrate_unsupported {
+            let wanted = c.bitrate.load(Ordering::Acquire);
+            if wanted != applied_kbps {
+                match c.encoder.set_bitrate(wanted) {
+                    Ok(()) => {
+                        tracing::info!(bitrate_kbps = wanted, "encoder bitrate applied");
+                        applied_kbps = wanted;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            negotiated_kbps = applied_kbps,
+                            "encoder cannot change bitrate live; keeping the negotiated bitrate"
+                        );
+                        bitrate_unsupported = true;
+                    }
+                }
+            }
+        }
         let outcome = c
             .encoder
             .encode(encode_data, enc_w, enc_h, force_key, &mut bits);
@@ -956,6 +1020,7 @@ fn video_loop(mut c: VideoCtx) {
                 fps: rate.rate(last_stats),
                 bitrate_mbps: rate.bitrate(last_stats) / 1e6,
                 encode_us: encode_w.summary(),
+                bitrate_kbps: applied_kbps,
             });
         }
     }

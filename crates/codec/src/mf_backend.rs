@@ -51,13 +51,25 @@ struct Job {
 
 type Reply = (Job, Result<EncodeOutcome, CodecError>);
 
+/// Requests to the MTA worker, which owns every COM object. Bitrate
+/// retunes travel on the same channel as encode jobs so they are applied
+/// in order, on the worker thread, between two frames — and the caller
+/// gets the MFT's real verdict back instead of assuming success.
+enum Request {
+    Encode(Job),
+    SetBitrate {
+        kbps: u32,
+        reply: Sender<Result<(), CodecError>>,
+    },
+}
+
 /// Synchronous, movable facade over an asynchronous hardware encoder MFT.
 #[derive(Debug)]
 pub struct MfEncoder {
     name: String,
     settings: EncoderSettings,
     nv12: Vec<u8>,
-    jobs: Option<Sender<Job>>,
+    requests: Option<Sender<Request>>,
     replies: Receiver<Reply>,
     worker: Option<JoinHandle<()>>,
 }
@@ -65,7 +77,7 @@ pub struct MfEncoder {
 impl MfEncoder {
     pub fn new(settings: EncoderSettings) -> Result<Self, CodecError> {
         let pixels = validate(settings)?;
-        let (jobs, rx) = mpsc::channel::<Job>();
+        let (requests, rx) = mpsc::channel::<Request>();
         let (tx, replies) = mpsc::channel();
         let (ready, init) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
@@ -86,22 +98,41 @@ impl MfEncoder {
                     }
                 };
                 if ready.send(Ok(state.name.clone())).is_ok() {
-                    while let Ok(mut job) = rx.recv() {
-                        let result = (|| {
-                            if (state.settings.width, state.settings.height)
-                                != (job.settings.width, job.settings.height)
-                            {
-                                // Release the old hardware session before opening the new one.
-                                state.stop();
-                                state = State::enumerate(job.settings)?;
-                                job.name = Some(state.name.clone());
-                                job.force = true;
+                    while let Ok(request) = rx.recv() {
+                        match request {
+                            Request::Encode(mut job) => {
+                                let result = (|| {
+                                    if (state.settings.width, state.settings.height)
+                                        != (job.settings.width, job.settings.height)
+                                    {
+                                        // Release the old hardware session before opening the new one.
+                                        state.stop();
+                                        state = State::enumerate(job.settings)?;
+                                        job.name = Some(state.name.clone());
+                                        job.force = true;
+                                    }
+                                    state.encode(&job.nv12, job.force, &mut job.bits)
+                                })();
+                                let failed = result.is_err();
+                                if tx.send((job, result)).is_err() || failed {
+                                    break;
+                                }
                             }
-                            state.encode(&job.nv12, job.force, &mut job.bits)
-                        })();
-                        let failed = result.is_err();
-                        if tx.send((job, result)).is_err() || failed {
-                            break;
+                            Request::SetBitrate { kbps, reply } => {
+                                // CBR mean-rate retune of the running
+                                // MFT: no stream restart, no forced
+                                // keyframe. A refusal is reported to the
+                                // caller but must not kill the encoder:
+                                // the session continues at the previous
+                                // bitrate (unlike an encode error above).
+                                let result = set(
+                                    &state.api,
+                                    &CODECAPI_AVEncCommonMeanBitRate,
+                                    (kbps * 1000).into(),
+                                )
+                                .map(|()| state.settings.bitrate_kbps = kbps);
+                                let _ = reply.send(result);
+                            }
                         }
                     }
                 }
@@ -120,7 +151,7 @@ impl MfEncoder {
             name,
             settings,
             nv12: vec![0; pixels * 3 / 2],
-            jobs: Some(jobs),
+            requests: Some(requests),
             replies,
             worker: Some(worker),
         })
@@ -129,7 +160,7 @@ impl MfEncoder {
 
 impl Drop for MfEncoder {
     fn drop(&mut self) {
-        self.jobs.take();
+        self.requests.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -174,10 +205,10 @@ impl VideoEncoder for MfEncoder {
             force: force_keyframe,
             name: None,
         };
-        self.jobs
+        self.requests
             .as_ref()
             .ok_or_else(|| error("encoder stopped"))?
-            .send(job)
+            .send(Request::Encode(job))
             .map_err(error)?;
         let (job, result) = self.replies.recv().map_err(error)?;
         self.nv12 = job.nv12;
@@ -186,6 +217,36 @@ impl VideoEncoder for MfEncoder {
             self.name = name;
         }
         result
+    }
+
+    fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), CodecError> {
+        if bitrate_kbps == 0 || bitrate_kbps.checked_mul(1000).is_none() {
+            return Err(CodecError::InvalidFrame(
+                "bitrate must be positive and fit in u32 bps",
+            ));
+        }
+        if bitrate_kbps == self.settings.bitrate_kbps {
+            return Ok(());
+        }
+        // The CODECAPI call must run on the MTA worker, which owns the
+        // ICodecAPI; this is a round trip on the request channel and the
+        // caller returns only once the worker has answered, so an `Ok`
+        // here means the MFT really accepted the new rate. Updating
+        // `self.settings` also makes a later resize re-enumerate the MFT
+        // at the adapted rate instead of the negotiated one (the worker
+        // builds its new state from the job's settings).
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .ok_or_else(|| error("encoder stopped"))?
+            .send(Request::SetBitrate {
+                kbps: bitrate_kbps,
+                reply: reply_tx,
+            })
+            .map_err(error)?;
+        reply_rx.recv_timeout(TIMEOUT).map_err(error)??;
+        self.settings.bitrate_kbps = bitrate_kbps;
+        Ok(())
     }
 }
 

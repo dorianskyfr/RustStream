@@ -79,11 +79,27 @@ pub enum CodecError {
     InvalidFrame(&'static str),
     #[error("codec backend error: {0}")]
     Backend(String),
+    #[error("not supported by this backend: {0}")]
+    Unsupported(&'static str),
 }
 
 /// Encodes BGRA frames into a compressed bitstream.
 pub trait VideoEncoder: Send {
     fn info(&self) -> EncoderInfo;
+
+    /// Changes the target bitrate while the session is running (adaptive
+    /// bitrate). The default implementation reports the change as
+    /// unsupported: the caller keeps the negotiated fixed bitrate and logs
+    /// it — a backend must never pretend a retune happened. A backend
+    /// that applies the change by recreating itself internally must emit
+    /// a keyframe on the next [`VideoEncoder::encode`] call, because the
+    /// decoder's reference chain belongs to the previous instance.
+    fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), CodecError> {
+        let _ = bitrate_kbps;
+        Err(CodecError::Unsupported(
+            "live bitrate changes are not supported by this encoder",
+        ))
+    }
 
     /// Encodes one tightly packed BGRA8 frame (`width * 4` bytes per row,
     /// even dimensions) into `out` (cleared first). A change of dimensions
