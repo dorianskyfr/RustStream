@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc4] - 2027-01-01
+
+Fourth release candidate: rc3's menu fix, plus self-update.
+
+### Added
+- **Automatic updates** in the desktop app. On startup (and on
+  demand in Settings → About) the app checks the project's published
+  GitHub releases — drafts are never listed by the API, so only
+  versions a human published are offered. A banner proposes the new
+  version; accepting downloads the Windows installer, verifies its
+  SHA-256 against the release's `SHA256SUMS.txt` (now attached to
+  every release), and launches it silently (per-user install, no
+  administrator prompt); the app then closes so the installer can
+  replace it. Channel rule: stable builds are only offered stable
+  releases, pre-release builds also get newer pre-releases.
+- The Settings → About card now shows the real running version
+  (it previously displayed a stale "0.1.0" string).
+
+### Fixed
+- The rc3 popup-menu fix is included (menus opened from the
+  pointer-release callback needed two clicks).
+
 ## [1.0.0-rc3] - 2027-01-01
 
 Third release candidate: same feature set as rc2, one interface fix.

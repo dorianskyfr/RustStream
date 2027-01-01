@@ -896,6 +896,12 @@ component SettingsPage {
     in property <string> fingerprint-full;
     in property <bool> dark;
     in property <bool> animations;
+    in property <string> app-version;
+    in property <string> update-version;
+    in property <string> update-note;
+    in property <bool> update-busy;
+    callback check-update();
+    callback install-update();
     callback set-hosting(bool);
     callback set-allow-pairing(bool);
     callback set-audio-enabled(bool);
@@ -1066,7 +1072,7 @@ component SettingsPage {
                     padding: 16px;
                     spacing: 10px;
                     Text {
-                        text: "RustStream 0.1.0 — préversion de développement";
+                        text: "RustStream " + root.app-version;
                         color: Theme.text;
                         font-size: Theme.font-m;
                         font-weight: 600;
@@ -1076,6 +1082,34 @@ component SettingsPage {
                         color: Theme.text-muted;
                         font-size: Theme.font-s;
                         wrap: word-wrap;
+                    }
+                    if root.update-version != "": Text {
+                        text: "Nouvelle version disponible : RustStream " + root.update-version;
+                        color: Theme.accent;
+                        font-size: Theme.font-s;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if root.update-note != "": Text {
+                        text: root.update-note;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-s;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Button {
+                            text: "Vérifier les mises à jour";
+                            enabled: !root.update-busy;
+                            clicked => { root.check-update(); }
+                        }
+                        if root.update-version != "": Button {
+                            text: "Mettre à jour";
+                            primary: true;
+                            enabled: !root.update-busy;
+                            clicked => { root.install-update(); }
+                        }
                     }
                     HorizontalLayout {
                         alignment: start;
@@ -1423,6 +1457,12 @@ export component AppWindow inherits Window {
     in property <string> error-text;
     in-out property <bool> add-open;
 
+    // Self-update (published GitHub releases).
+    in property <string> app-version;
+    in property <string> update-version;
+    in property <string> update-note;
+    in property <bool> update-busy;
+
     callback connect(string);
     callback remove-computer(string);
     callback add-computer(string, string);
@@ -1445,6 +1485,9 @@ export component AppWindow inherits Window {
     callback toggle-fullscreen();
     callback select-display(int);
     callback dismiss-error();
+    callback check-update();
+    callback install-update();
+    callback dismiss-update();
     callback stream-pointer(float, float, float, float);
     callback stream-button(int, bool);
     callback stream-wheel(float, float);
@@ -1519,6 +1562,12 @@ export component AppWindow inherits Window {
             fingerprint-full: root.fingerprint-full;
             dark: root.dark;
             animations: root.animations;
+            app-version: root.app-version;
+            update-version: root.update-version;
+            update-note: root.update-note;
+            update-busy: root.update-busy;
+            check-update => { root.check-update(); }
+            install-update => { root.install-update(); }
             set-hosting(v) => { root.set-hosting(v); }
             set-allow-pairing(v) => { root.set-allow-pairing(v); }
             set-audio-enabled(v) => { root.set-audio-enabled(v); }
@@ -1528,6 +1577,47 @@ export component AppWindow inherits Window {
             rename-device(n) => { root.rename-device(n); }
             set-dark(v) => { root.set-dark(v); }
             set-animations(v) => { root.set-animations(v); }
+        }
+    }
+
+    // Update banner (floats over the top of the content area).
+    if !root.in-session && root.update-version != "": Rectangle {
+        x: 112px + (parent.width - 112px - self.width) / 2;
+        y: 12px;
+        width: min(580px, parent.width - 112px - 24px);
+        height: 48px;
+        background: Theme.surface-solid;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000088;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 8px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 10px;
+            Text {
+                text: "RustStream " + root.update-version + " est disponible";
+                color: Theme.text;
+                font-size: Theme.font-m;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Button {
+                text: "Mettre à jour";
+                primary: true;
+                enabled: !root.update-busy;
+                clicked => { root.install-update(); }
+            }
+            Button {
+                text: "Plus tard";
+                quiet: true;
+                clicked => { root.dismiss-update(); }
+            }
         }
     }
 

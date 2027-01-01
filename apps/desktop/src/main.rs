@@ -39,6 +39,7 @@ mod ui {
     #![allow(missing_debug_implementations, clippy::all, clippy::unwrap_used)]
     slint::include_modules!();
 }
+mod update;
 use ui::*;
 
 /// How long a LAN beacon keeps a computer marked as "on the network".
@@ -57,6 +58,8 @@ enum UiMsg {
         event: ClientEvent,
     },
     KeyboardEscape,
+    UpdateChecked(Result<Option<update::UpdateInfo>, String>),
+    UpdateInstalled(Result<String, String>),
 }
 
 thread_local! {
@@ -133,6 +136,12 @@ struct App {
     next_session: u64,
     frames: Arc<FrameSlot>,
     link: LinkHistory,
+    /// Newest applicable published release, once a check found one.
+    update: Option<update::UpdateInfo>,
+    update_checking: bool,
+    /// Whether the running check was asked from Settings (its result
+    /// is reported even when nothing is available).
+    update_manual: bool,
 }
 
 /// Recent bitrate / round-trip samples of the active session, for the home
@@ -1230,13 +1239,115 @@ impl App {
             UiMsg::Resolved { session, result } => self.on_resolved(session, result),
             UiMsg::Client { session, event } => self.on_client_event(session, event),
             UiMsg::KeyboardEscape => self.keyboard_escape(),
+            UiMsg::UpdateChecked(result) => self.on_update_checked(result),
+            UiMsg::UpdateInstalled(result) => self.on_update_installed(result),
         }
+    }
+
+    // ---------- Self-update ----------
+
+    /// Checks the published GitHub releases for a newer version. Runs
+    /// on a plain thread (blocking HTTP), posts the result back.
+    fn check_update(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_manual = manual;
+        self.ui.set_update_busy(true);
+        if manual {
+            self.ui.set_update_note(s("Vérification des mises à jour…"));
+        }
+        std::thread::spawn(move || {
+            if !manual {
+                // Let the window settle before the startup check.
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            let result = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+                .map_err(|e| e.to_string())
+                .and_then(|current| update::check(&current).map_err(|e| format!("{e:#}")));
+            post(UiMsg::UpdateChecked(result));
+        });
+    }
+
+    fn on_update_checked(&mut self, result: Result<Option<update::UpdateInfo>, String>) {
+        self.update_checking = false;
+        self.ui.set_update_busy(false);
+        match result {
+            Ok(Some(info)) => {
+                self.ui.set_update_version(s(format!("v{}", info.version)));
+                self.ui.set_update_note(s(""));
+                self.update = Some(info);
+            }
+            Ok(None) => {
+                self.update = None;
+                self.ui.set_update_version(s(""));
+                if self.update_manual {
+                    self.ui.set_update_note(s(format!(
+                        "Vous êtes à jour (RustStream {}).",
+                        env!("CARGO_PKG_VERSION")
+                    )));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "update check failed");
+                if self.update_manual {
+                    self.ui
+                        .set_update_note(s(format!("Échec de la vérification : {e}")));
+                }
+            }
+        }
+    }
+
+    fn install_update(&mut self) {
+        let Some(info) = self.update.take() else {
+            return;
+        };
+        self.ui.set_update_busy(true);
+        self.ui
+            .set_update_note(s("Téléchargement de la mise à jour…"));
+        std::thread::spawn(move || {
+            let result = update::download_and_install(&info).map_err(|e| format!("{e:#}"));
+            post(UiMsg::UpdateInstalled(result));
+        });
+    }
+
+    fn on_update_installed(&mut self, result: Result<String, String>) {
+        self.ui.set_update_busy(false);
+        match result {
+            Ok(note) => {
+                self.ui.set_update_note(s(note));
+                self.ui.set_update_version(s(""));
+                // The installer is running and replaces this build;
+                // exit so no file stays locked.
+                std::process::exit(0);
+            }
+            Err(e) => {
+                self.ui
+                    .set_update_note(s(format!("Échec de la mise à jour : {e}")));
+            }
+        }
+    }
+
+    fn dismiss_update(&mut self) {
+        self.update = None;
+        self.ui.set_update_version(s(""));
+        self.ui.set_update_note(s(""));
     }
 }
 
 fn wire_callbacks(ui: &AppWindow) {
     ui.on_set_hosting(|on| {
         with_app(|a| a.set_hosting(on));
+    });
+    ui.on_check_update(|| {
+        with_app(|a| a.check_update(true));
+    });
+    ui.on_install_update(|| {
+        with_app(|a| a.install_update());
+    });
+    ui.on_dismiss_update(|| {
+        with_app(|a| a.dismiss_update());
     });
     ui.on_set_allow_pairing(|v| {
         with_app(|a| {
@@ -1574,6 +1685,9 @@ fn main() -> anyhow::Result<()> {
             discovery_stop,
             client: None,
             next_session: 0,
+            update: None,
+            update_checking: false,
+            update_manual: false,
             link: LinkHistory::default(),
             frames: Arc::new(FrameSlot {
                 frame: Mutex::new(None),
@@ -1581,11 +1695,13 @@ fn main() -> anyhow::Result<()> {
             }),
         });
     });
+    ui.set_app_version(s(env!("CARGO_PKG_VERSION")));
     with_app(|a| {
         a.refresh_all();
         if hosting {
             a.start_host();
         }
+        a.check_update(false);
     });
 
     let timer = slint::Timer::default();

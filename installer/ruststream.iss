@@ -12,7 +12,7 @@
 ; identity other computers trust.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0-rc3"
+  #define AppVersion "1.0.0-rc4"
 #endif
 
 #define AppName "RustStream"

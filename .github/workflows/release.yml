@@ -59,6 +59,18 @@ jobs:
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer\ruststream.iss
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "RustStream-${{ steps.version.outputs.version }}-windows-x64-portable.zip",
+            "target/installer/RustStream-Setup-${{ steps.version.outputs.version }}-x64.exe"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
       - name: Draft release
         uses: softprops/action-gh-release@v2
         with:
@@ -73,3 +85,4 @@ jobs:
           files: |
             RustStream-${{ steps.version.outputs.version }}-windows-x64-portable.zip
             target/installer/RustStream-Setup-${{ steps.version.outputs.version }}-x64.exe
+            SHA256SUMS.txt

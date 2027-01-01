@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc3"
+version = "1.0.0-rc4"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -25,16 +25,16 @@ repository = "https://github.com/dorianskyfr/RustStream"
 
 [workspace.dependencies]
 # Internal crates
-ruststream-protocol = { path = "crates/protocol", version = "1.0.0-rc3" }
-ruststream-telemetry = { path = "crates/telemetry", version = "1.0.0-rc3" }
-ruststream-security = { path = "crates/security", version = "1.0.0-rc3" }
-ruststream-network = { path = "crates/network", version = "1.0.0-rc3" }
-ruststream-audio = { path = "crates/audio", version = "1.0.0-rc3" }
-ruststream-capture = { path = "crates/capture", version = "1.0.0-rc3" }
-ruststream-codec = { path = "crates/codec", version = "1.0.0-rc3" }
-ruststream-input = { path = "crates/input", version = "1.0.0-rc3" }
-ruststream-platform-windows = { path = "crates/platform-windows", version = "1.0.0-rc3" }
-ruststream-core = { path = "crates/core", version = "1.0.0-rc3" }
+ruststream-protocol = { path = "crates/protocol", version = "1.0.0-rc4" }
+ruststream-telemetry = { path = "crates/telemetry", version = "1.0.0-rc4" }
+ruststream-security = { path = "crates/security", version = "1.0.0-rc4" }
+ruststream-network = { path = "crates/network", version = "1.0.0-rc4" }
+ruststream-audio = { path = "crates/audio", version = "1.0.0-rc4" }
+ruststream-capture = { path = "crates/capture", version = "1.0.0-rc4" }
+ruststream-codec = { path = "crates/codec", version = "1.0.0-rc4" }
+ruststream-input = { path = "crates/input", version = "1.0.0-rc4" }
+ruststream-platform-windows = { path = "crates/platform-windows", version = "1.0.0-rc4" }
+ruststream-core = { path = "crates/core", version = "1.0.0-rc4" }
 
 # External crates
 anyhow = "1"
@@ -49,6 +49,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
+ureq = "3"
 sha2 = "0.10"
 slint = "1.19"
 raw-window-handle = "0.6"
