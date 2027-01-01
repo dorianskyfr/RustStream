@@ -180,6 +180,16 @@ pub enum ControlMessage {
         frames_decoded: u32,
         frames_dropped: u32,
         decode_us_p50: u32,
+        /// Median of the client's *estimated* display latency
+        /// (capture → presentation, from the monotonic timestamps in
+        /// the video header and the time-sync offset), when a clock
+        /// estimate is available. It is an estimate, not a measurement:
+        /// the two monotonic clocks are never directly comparable.
+        ///
+        /// Appended at the end of the struct. `PROTOCOL_VERSION` is
+        /// deliberately *not* bumped: pre-1.0 both peers are always
+        /// upgraded together (same reasoning as `StreamRequest::audio`).
+        display_latency_us_p50: Option<u32>,
     },
     /// Orderly shutdown. The sender closes the connection afterwards.
     Goodbye {
@@ -220,6 +230,32 @@ pub enum ControlMessage {
     /// versioning reasoning.
     GamepadRemoved {
         slot: u8,
+    },
+    /// Client → host: first half of an NTP-style clock synchronisation
+    /// exchange. `client_send_us` is the client's monotonic clock (µs)
+    /// when the request was sent. The host answers with
+    /// [`ControlMessage::TimeSyncResponse`]; from the four timestamps
+    /// the client estimates the offset between the two monotonic clocks
+    /// and can then interpret the `captured_at_us` stamp of every video
+    /// frame. The result is an *estimate* of the display latency, never
+    /// an exact measurement.
+    ///
+    /// Appended at the end of the enum; see `GamepadState` above for the
+    /// versioning reasoning.
+    TimeSyncRequest {
+        client_send_us: u64,
+    },
+    /// Host → client: answer to [`ControlMessage::TimeSyncRequest`],
+    /// echoing `client_send_us` and adding the host monotonic clock
+    /// (µs) at reception and at emission, so the client can subtract
+    /// the host's processing time from the round trip.
+    ///
+    /// Appended at the end of the enum; see `GamepadState` above for the
+    /// versioning reasoning.
+    TimeSyncResponse {
+        client_send_us: u64,
+        host_recv_us: u64,
+        host_send_us: u64,
     },
 }
 

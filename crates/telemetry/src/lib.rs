@@ -152,6 +152,13 @@ pub struct SessionStats {
     /// Host capture timestamp → client frame ready (requires synchronized
     /// clocks; only meaningful in loopback/benchmark mode).
     pub end_to_end_us: Summary,
+    /// *Estimated* capture → presentation latency: the frame's host
+    /// monotonic capture stamp, translated by the clock offset estimated
+    /// from the control-stream time sync, compared to the client's
+    /// monotonic clock when the decoded frame is presented. An estimate
+    /// (clock drift between syncs is not corrected), `count == 0` when
+    /// no clock estimate is available yet.
+    pub estimated_display_latency_us: Summary,
 }
 
 #[cfg(test)]

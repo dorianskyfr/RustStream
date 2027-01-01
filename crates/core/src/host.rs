@@ -43,7 +43,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::adapt::{BitrateController, ClientSample};
-use crate::{AppContext, CoreError, Result, unix_micros};
+use crate::{AppContext, CoreError, Result, monotonic_micros, unix_micros};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -774,7 +774,25 @@ async fn run_session(
                 Some(ControlMessage::Ping { nonce }) => {
                     let _ = ctl_tx.send(ControlMessage::Pong { nonce });
                 }
-                Some(ControlMessage::ClientReport { frames_decoded, frames_dropped, decode_us_p50 }) => {
+                Some(ControlMessage::TimeSyncRequest { client_send_us }) => {
+                    // Both stamps are taken around the send so the
+                    // client can subtract our processing time; the
+                    // channel hop to the writer task is not measured
+                    // (sub-millisecond on a local task queue).
+                    let host_recv_us = monotonic_micros();
+                    let _ = ctl_tx.send(ControlMessage::TimeSyncResponse {
+                        client_send_us,
+                        host_recv_us,
+                        host_send_us: monotonic_micros(),
+                    });
+                }
+                Some(ControlMessage::ClientReport { frames_decoded, frames_dropped, decode_us_p50, display_latency_us_p50 }) => {
+                    if let Some(us) = display_latency_us_p50 {
+                        tracing::debug!(
+                            estimated_display_latency_ms = f64::from(us) / 1000.0,
+                            "client reports its estimated display latency"
+                        );
+                    }
                     let sample = ClientSample {
                         frames_decoded,
                         frames_dropped,
@@ -1101,6 +1119,10 @@ fn video_loop(mut c: VideoCtx) {
         }
         let timestamp_us =
             unix_micros().saturating_sub(frame.captured_at.elapsed().as_micros() as u64);
+        // Same capture instant on the host monotonic clock: this is the
+        // stamp the client's clock-sync offset makes interpretable.
+        let captured_at_us =
+            monotonic_micros().saturating_sub(frame.captured_at.elapsed().as_micros() as u64);
         let t0 = Instant::now();
         // Downscale to the streamed size when the cap reduced it; the
         // encoder only ever sees frames at `size`.
@@ -1158,6 +1180,7 @@ fn video_loop(mut c: VideoCtx) {
                     frame_id,
                     keyframe,
                     timestamp_us,
+                    captured_at_us,
                 };
                 frame_id = frame_id.wrapping_add(1);
                 match ruststream_network::video::send_frame(&c.conn, meta, &bits) {

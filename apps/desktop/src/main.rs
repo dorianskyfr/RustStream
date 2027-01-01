@@ -305,6 +305,18 @@ fn session_stat_lines(st: &SessionStats, decoder: &str) -> Vec<StatLine> {
             )),
         },
         StatLine {
+            label: s("Latence d'affichage estimée p50 / p95"),
+            value: if st.estimated_display_latency_us.count > 0 {
+                s(format!(
+                    "{:.1} / {:.1} ms",
+                    ms(st.estimated_display_latency_us.p50),
+                    ms(st.estimated_display_latency_us.p95)
+                ))
+            } else {
+                s("—")
+            },
+        },
+        StatLine {
             label: s("Images abandonnées"),
             value: s(st.frames_dropped.to_string()),
         },
@@ -751,6 +763,21 @@ impl App {
                 .map_or(ServerPolicy::Pairing, ServerPolicy::Pinned),
             device_name: self.settings.device_name.clone(),
             request: self.settings.stream_request(c.target.display),
+            // A JSON report of every session lands in the data folder;
+            // the path is logged (the core logs again once written).
+            session_export: Some({
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let path = self
+                    .ctx
+                    .paths
+                    .config_dir
+                    .join("sessions")
+                    .join(format!("session-{stamp}.json"));
+                tracing::info!(path = %path.display(), "session export will be written here");
+                path
+            }),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.rt.spawn(async move {

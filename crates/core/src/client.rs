@@ -24,6 +24,7 @@
 //!   letting latency grow.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -45,8 +46,10 @@ use ruststream_telemetry::{RateMeter, SessionStats, Window};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+use crate::clocksync::ClockSync;
+use crate::export::AudioStatsExport;
 use crate::host::describe_close;
-use crate::{CoreError, Result, unix_micros};
+use crate::{CoreError, Result, monotonic_micros, unix_micros};
 
 /// How the client reaches the host.
 #[derive(Debug, Clone)]
@@ -72,6 +75,11 @@ pub struct ClientConfig {
     pub policy: ServerPolicy,
     pub device_name: String,
     pub request: StreamRequest,
+    /// When set, the supervisor writes a JSON session report (see
+    /// [`crate::export`]) to this path once the session is fully over
+    /// (after any reconnections). Best-effort: a write failure is only
+    /// logged.
+    pub session_export: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +146,10 @@ pub struct DecodedFrame<'a> {
     pub frame_id: u32,
     /// Host capture time (Unix µs, host clock).
     pub capture_timestamp_us: u64,
+    /// Host capture instant on the host's monotonic clock (µs);
+    /// interpretable on the client only through the clock-sync offset
+    /// (see [`crate::clocksync`]).
+    pub captured_at_us: u64,
     pub decode_time: Duration,
 }
 
@@ -256,6 +268,12 @@ struct SessionOutcome {
     /// The host was paired during this attempt: later attempts can pin
     /// it and skip the human SAS confirmation.
     newly_paired: bool,
+    // Session-report material (see [`crate::export`]), when the attempt
+    // got far enough to have some.
+    host_name: Option<String>,
+    params: Option<SessionParams>,
+    final_stats: Option<SessionStats>,
+    audio_stats: Option<AudioStatsExport>,
 }
 
 /// Facts a session records about itself while it runs, so that its end
@@ -268,6 +286,11 @@ struct SessionFacts {
     newly_paired: bool,
     /// Set at the break sites that know exactly how the session ended.
     marker: Option<EndKind>,
+    // Session-report material, filled in as the session progresses.
+    host_name: Option<String>,
+    params: Option<SessionParams>,
+    last_stats: Option<SessionStats>,
+    audio_stats: Option<AudioStatsExport>,
 }
 
 fn classify(result: Result<String>, facts: &SessionFacts) -> SessionOutcome {
@@ -278,6 +301,10 @@ fn classify(result: Result<String>, facts: &SessionFacts) -> SessionOutcome {
         established_for: facts.connected_at.map(|t| t.elapsed()),
         host_fingerprint: facts.host_fingerprint,
         newly_paired: facts.newly_paired,
+        host_name: facts.host_name.clone(),
+        params: facts.params,
+        final_stats: facts.last_stats,
+        audio_stats: facts.audio_stats,
     };
     match result {
         Ok(reason) => SessionOutcome {
@@ -385,6 +412,26 @@ async fn supervise(
     let mut ever_connected = false;
     let mut reconnect_attempt = false;
 
+    // Session-report accumulation (see `crate::export`): the latest
+    // facts of every attempt are kept, so the report describes the
+    // last established session plus every reconnection on the way.
+    let export_started = Instant::now();
+    let export_started_unix_ms = unix_micros() / 1000;
+    let mut export_events: Vec<crate::export::ExportEvent> = Vec::new();
+    let mut export_reconnections: u32 = 0;
+    let mut export_host_name: Option<String> = None;
+    let mut export_host_fingerprint: Option<Fingerprint> = None;
+    let mut export_params: Option<SessionParams> = None;
+    let mut export_stats: Option<SessionStats> = None;
+    let mut export_audio: Option<AudioStatsExport> = None;
+    let export_at = |events: &mut Vec<crate::export::ExportEvent>, kind: &str, detail: String| {
+        events.push(crate::export::ExportEvent {
+            at_ms: u64::try_from(export_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            kind: kind.to_string(),
+            detail,
+        });
+    };
+
     let (reason, error, rejected) = loop {
         let (a_input_tx, a_input_rx) = mpsc::unbounded_channel();
         let (a_cmd_tx, a_cmd_rx) = mpsc::unbounded_channel();
@@ -416,6 +463,33 @@ async fn supervise(
 
         if out.established_for.is_some() {
             ever_connected = true;
+            export_at(
+                &mut export_events,
+                if reconnect_attempt {
+                    "reconnected"
+                } else {
+                    "connected"
+                },
+                out.host_name.clone().unwrap_or_default(),
+            );
+            if reconnect_attempt {
+                export_reconnections = export_reconnections.saturating_add(1);
+            }
+        }
+        if out.host_name.is_some() {
+            export_host_name = out.host_name.clone();
+        }
+        if out.host_fingerprint.is_some() {
+            export_host_fingerprint = out.host_fingerprint;
+        }
+        if out.params.is_some() {
+            export_params = out.params;
+        }
+        if out.final_stats.is_some() {
+            export_stats = out.final_stats;
+        }
+        if out.audio_stats.is_some() {
+            export_audio = out.audio_stats;
         }
         // A device paired during this attempt is pinned for the next
         // ones: the host trusts it, so reconnection needs no human SAS
@@ -460,6 +534,11 @@ async fn supervise(
                     delay_ms: u32::try_from(delay.as_millis()).unwrap_or(u32::MAX),
                     reason: out.reason.clone(),
                 });
+                export_at(
+                    &mut export_events,
+                    "reconnecting",
+                    format!("attempt {attempt}: {}", out.reason),
+                );
                 reconnect_attempt = true;
                 // Interruptible backoff: a user disconnect aborts the
                 // wait instead of being noticed only afterwards.
@@ -476,6 +555,40 @@ async fn supervise(
             }
         }
     };
+
+    export_at(&mut export_events, "disconnected", reason.clone());
+    if let Some(path) = &cfg.session_export {
+        let export = crate::export::SessionExport {
+            format_version: crate::export::EXPORT_FORMAT_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: ruststream_protocol::PROTOCOL_VERSION,
+            client_device: cfg.device_name.clone(),
+            host_name: export_host_name,
+            host_fingerprint: export_host_fingerprint.map(|fp| fp.to_hex()),
+            path: match cfg.plan {
+                ConnectPlan::Direct(_) => "direct",
+                ConnectPlan::Relay { .. } => "relay",
+            }
+            .to_string(),
+            started_unix_ms: export_started_unix_ms,
+            duration_ms: u64::try_from(export_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            end_reason: reason.clone(),
+            session: export_params,
+            stats: export_stats,
+            estimated_display_latency_us: export_stats
+                .map(|s| s.estimated_display_latency_us)
+                .filter(|s| s.count > 0),
+            audio: export_audio,
+            reconnections: export_reconnections,
+            events: export_events,
+        };
+        match export.write_json(path) {
+            Ok(()) => tracing::info!(path = %path.display(), "session export written"),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "cannot write session export")
+            }
+        }
+    }
 
     input_pump.abort();
     cmd_pump.abort();
@@ -499,6 +612,12 @@ struct StatsState {
     height: u32,
     decode: Window,
     end_to_end: Window,
+    /// Estimated capture → presentation latency (µs), from the frame's
+    /// monotonic capture stamp and [`StatsState::clock_offset_us`].
+    display_latency: Window,
+    /// Latest clock-sync estimate: host monotonic → client monotonic
+    /// offset (µs). `None` until the first accepted sync exchange.
+    clock_offset_us: Option<i64>,
     decoded: RateMeter,
     frames_decoded: u32,
 }
@@ -701,6 +820,8 @@ async fn session_flow(
     facts.connected_at = Some(Instant::now());
     facts.host_fingerprint = Some(host_fp);
     facts.newly_paired = newly_paired;
+    facts.host_name = Some(host_name.clone());
+    facts.params = Some(params);
     let _ = events.send(ClientEvent::Connected {
         decoder: decoder_name,
         host_name,
@@ -767,6 +888,8 @@ async fn session_flow(
         height: params.height,
         decode: Window::new(600),
         end_to_end: Window::new(600),
+        display_latency: Window::new(300),
+        clock_offset_us: None,
         decoded: RateMeter::new(Duration::from_secs(1)),
         frames_decoded: 0,
     }));
@@ -807,6 +930,15 @@ async fn session_flow(
     // (or no gamepad support at all) is a normal situation.
     let gamepad_stop = Arc::new(AtomicBool::new(false));
     let gamepad = crate::gamepad::spawn_gamepad_thread(input_sender, gamepad_stop.clone());
+
+    // Clock synchronisation (see `crate::clocksync`): a burst of 3
+    // exchanges right away, then a fresh burst every 60 s — the two
+    // monotonic clocks drift independently, so the offset is only ever
+    // an estimate, refreshed rather than trusted forever.
+    let mut clock_sync = ClockSync::new();
+    let mut sync_pending: Option<(u64, Instant)> = None;
+    let mut sync_burst_left: u8 = 3;
+    let mut sync_due = tokio::time::Instant::now();
 
     let mut reasm = Reassembler::new(4);
     let mut awaiting_key = true;
@@ -924,6 +1056,23 @@ async fn session_flow(
                 Some(ControlMessage::Ping { nonce }) => {
                     let _ = ctl_tx.send(ControlMessage::Pong { nonce });
                 }
+                Some(ControlMessage::TimeSyncResponse { client_send_us, host_recv_us, host_send_us }) => {
+                    if sync_pending.is_some_and(|(t0, _)| t0 == client_send_us) {
+                        sync_pending = None;
+                        let t3 = monotonic_micros();
+                        if let Some(est) = clock_sync.observe(client_send_us, host_recv_us, host_send_us, t3) {
+                            if let Ok(mut s) = stats.lock() {
+                                s.clock_offset_us = Some(est.offset_us);
+                            }
+                            tracing::debug!(
+                                offset_us = est.offset_us,
+                                rtt_us = est.rtt_us,
+                                samples = est.samples,
+                                "clock sync estimate updated"
+                            );
+                        }
+                    }
+                }
                 Some(ControlMessage::Goodbye { reason }) => {
                     facts.marker = Some(EndKind::Host);
                     break format!("host: {reason}");
@@ -939,6 +1088,25 @@ async fn session_flow(
                     break "disconnected".to_string();
                 }
             },
+            _ = tokio::time::sleep_until(sync_due) => {
+                // A request whose answer never arrived must not block
+                // the schedule forever: drop it after 5 s and move on.
+                if sync_pending.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(5)) {
+                    sync_pending = None;
+                }
+                if sync_pending.is_none() {
+                    let t0 = monotonic_micros();
+                    sync_pending = Some((t0, Instant::now()));
+                    let _ = ctl_tx.send(ControlMessage::TimeSyncRequest { client_send_us: t0 });
+                }
+                if sync_burst_left > 1 {
+                    sync_burst_left -= 1;
+                    sync_due = tokio::time::Instant::now() + Duration::from_millis(120);
+                } else {
+                    sync_burst_left = 3;
+                    sync_due = tokio::time::Instant::now() + Duration::from_secs(60);
+                }
+            }
             _ = tick.tick() => {
                 // Recovery must not depend on incoming video: if the keyframe
                 // itself was lost and the host screen is static, nothing else
@@ -952,12 +1120,13 @@ async fn session_flow(
                 let snapshot = stats.lock().ok().map(|mut s| {
                     let decode = s.decode.summary();
                     let e2e = s.end_to_end.summary();
+                    let latency = s.display_latency.summary();
                     let fps = s.decoded.rate(now);
                     let decoded = s.frames_decoded;
-                    (s.width, s.height, decode, e2e, fps, decoded)
+                    (s.width, s.height, decode, e2e, latency, fps, decoded)
                 });
-                if let Some((width, height, decode_us, end_to_end_us, fps, decoded)) = snapshot {
-                    let _ = events.send(ClientEvent::Stats(SessionStats {
+                if let Some((width, height, decode_us, end_to_end_us, latency, fps, decoded)) = snapshot {
+                    let snapshot_stats = SessionStats {
                         width,
                         height,
                         fps,
@@ -968,11 +1137,16 @@ async fn session_flow(
                         decode_us,
                         encode_us: Default::default(),
                         end_to_end_us,
-                    }));
+                        estimated_display_latency_us: latency,
+                    };
+                    facts.last_stats = Some(snapshot_stats);
+                    let _ = events.send(ClientEvent::Stats(snapshot_stats));
                     let _ = ctl_tx.send(ControlMessage::ClientReport {
                         frames_decoded: decoded,
                         frames_dropped: u32::try_from(frames_dropped).unwrap_or(u32::MAX),
                         decode_us_p50: u32::try_from(decode_us.p50).unwrap_or(u32::MAX),
+                        display_latency_us_p50: (latency.count > 0)
+                            .then(|| u32::try_from(latency.p50).unwrap_or(u32::MAX)),
                     });
                 }
             }
@@ -1004,6 +1178,13 @@ async fn session_flow(
                 duplicates = s.duplicates,
                 "audio session stats"
             );
+            facts.audio_stats = Some(AudioStatsExport {
+                received: s.received,
+                played: s.played,
+                lost: s.lost,
+                late: s.late,
+                duplicates: s.duplicates,
+            });
         }
     }
     Ok(reason)
@@ -1074,6 +1255,7 @@ fn decoder_loop(
                         rgba: &rgba,
                         frame_id: f.meta.frame_id,
                         capture_timestamp_us: f.meta.timestamp_us,
+                        captured_at_us: f.meta.captured_at_us,
                         decode_time,
                     });
                 }
@@ -1081,6 +1263,23 @@ fn decoder_loop(
                     s.decode.record_duration(decode_time);
                     s.end_to_end
                         .record(unix_micros().saturating_sub(f.meta.timestamp_us));
+                    // Estimated display latency: the frame has just
+                    // been presented (the callback above is the
+                    // presentation), so its age is "now" on our
+                    // monotonic clock minus the capture instant
+                    // translated by the sync offset. Negative or
+                    // absurd ages mean the estimate is off (drift,
+                    // rejected sync); they are dropped, not recorded.
+                    if let Some(offset) = s.clock_offset_us {
+                        let captured_on_client =
+                            i128::from(f.meta.captured_at_us) + i128::from(offset);
+                        let age = i128::from(monotonic_micros()) - captured_on_client;
+                        if let Ok(age) = u64::try_from(age)
+                            && age <= 5_000_000
+                        {
+                            s.display_latency.record(age);
+                        }
+                    }
                     s.decoded.record(Instant::now(), 0);
                     s.frames_decoded = s.frames_decoded.wrapping_add(1);
                     s.width = width;

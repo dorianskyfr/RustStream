@@ -14,7 +14,7 @@ use crate::ProtocolError;
 /// Datagram type tag for video fragments.
 pub const KIND_VIDEO: u8 = 0x01;
 /// Fixed header size of a video fragment.
-pub const HEADER_LEN: usize = 18;
+pub const HEADER_LEN: usize = 26;
 /// Upper bound on fragments per frame (≈ 4.7 MB at 1200-byte datagrams).
 pub const MAX_FRAGMENTS: u16 = 4096;
 
@@ -27,8 +27,20 @@ pub struct FrameMeta {
     /// sessions are restarted long before that).
     pub frame_id: u32,
     pub keyframe: bool,
-    /// Host capture timestamp in microseconds (host monotonic clock).
+    /// Host capture timestamp in microseconds (host wall clock, Unix µs).
     pub timestamp_us: u64,
+    /// Host capture instant in microseconds on the host's *monotonic*
+    /// clock. Combined with the clock offset estimated by the control
+    /// stream time sync (see `ControlMessage::TimeSyncRequest`), the
+    /// client turns this into an estimated capture→display latency.
+    /// The monotonic epoch is arbitrary (per process), so the value is
+    /// meaningless without that offset.
+    ///
+    /// Appended at the end of the fixed header. `PROTOCOL_VERSION` is
+    /// deliberately *not* bumped: pre-1.0 both peers are always upgraded
+    /// together, so the changed header layout never crosses versions in
+    /// practice (same reasoning as `StreamRequest::audio`).
+    pub captured_at_us: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +58,7 @@ impl Header {
         out.put_u16_le(self.count);
         out.put_u8(if self.meta.keyframe { FLAG_KEYFRAME } else { 0 });
         out.put_u64_le(self.meta.timestamp_us);
+        out.put_u64_le(self.meta.captured_at_us);
     }
 
     fn parse(d: &[u8]) -> Result<Self, ProtocolError> {
@@ -62,6 +75,8 @@ impl Header {
         let flags = d[9];
         let mut ts = [0u8; 8];
         ts.copy_from_slice(&d[10..18]);
+        let mut cap = [0u8; 8];
+        cap.copy_from_slice(&d[18..26]);
         if count == 0 || count > MAX_FRAGMENTS || index >= count {
             return Err(ProtocolError::Malformed("invalid fragment index/count"));
         }
@@ -73,6 +88,7 @@ impl Header {
                 frame_id,
                 keyframe: flags & FLAG_KEYFRAME != 0,
                 timestamp_us: u64::from_le_bytes(ts),
+                captured_at_us: u64::from_le_bytes(cap),
             },
             index,
             count,
@@ -305,7 +321,26 @@ mod tests {
             frame_id: id,
             keyframe: key,
             timestamp_us: u64::from(id) * 16_666,
+            captured_at_us: 1_000_000 + u64::from(id) * 16_666,
         }
+    }
+
+    #[test]
+    fn header_roundtrips_both_timestamps() {
+        // A single-fragment frame: the reassembler hands back the exact
+        // metadata that was fragmented, monotonic capture stamp included.
+        let m = FrameMeta {
+            frame_id: 42,
+            keyframe: true,
+            timestamp_us: 1_767_225_600_123_456,
+            captured_at_us: 987_654_321,
+        };
+        let parts = frags(m, &payload(10, 3), 1200);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].len(), HEADER_LEN + 10);
+        let mut r = Reassembler::default();
+        let f = r.push(parts[0].clone()).expect("push").expect("complete");
+        assert_eq!(f.meta, m);
     }
 
     fn frags(m: FrameMeta, data: &[u8], mtu: usize) -> Vec<Bytes> {
