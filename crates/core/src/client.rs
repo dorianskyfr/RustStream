@@ -1,5 +1,14 @@
 //! Client side: connects to a host, decodes the stream, forwards input.
 //!
+//! * A supervisor task runs the session attempts: when an *established*
+//!   session is lost to the network, it waits out the
+//!   [`crate::reconnect`] backoff and reconnects on the same plan —
+//!   direct, or through the relay with the same session code — until
+//!   the policy gives up, the host ends the session, a fatal error
+//!   occurs, or the user disconnects. Input queued while no attempt is
+//!   live is dropped (purge), and every new session starts by sending
+//!   a neutral input state.
+//!
 //! * The async task owns the QUIC connection: datagram reassembly, control
 //!   messages, statistics.
 //! * `rs-client-audio` (OS thread, only when audio was negotiated) drains
@@ -33,7 +42,7 @@ use ruststream_security::{
     verify_commitment,
 };
 use ruststream_telemetry::{RateMeter, SessionStats, Window};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 use crate::host::describe_close;
@@ -97,6 +106,20 @@ pub enum ClientEvent {
         rgba: Vec<u8>,
     },
     Stats(SessionStats),
+    /// An established session was lost to the network; the supervisor
+    /// will retry after `delay_ms`. The session is *not* over: no
+    /// `Disconnected` follows unless the reconnection gives up.
+    Reconnecting {
+        /// 1-based attempt number within this outage.
+        attempt: u32,
+        delay_ms: u32,
+        /// Why the previous session ended.
+        reason: String,
+    },
+    /// A reconnection attempt succeeded; a fresh session is live
+    /// (emitted immediately after [`ClientEvent::Connected`] when the
+    /// session is a reconnection rather than the first connection).
+    Reconnected,
     Disconnected {
         reason: String,
         error: bool,
@@ -181,6 +204,11 @@ impl Drop for ClientHandle {
 }
 
 /// Starts a client session on `rt`. Progress is reported through `events`.
+///
+/// The spawned task is a supervisor (see [`supervise`]): it runs one
+/// session attempt after another and reconnects automatically after a
+/// network loss, until a final outcome. Exactly one
+/// [`ClientEvent::Disconnected`] is emitted, at the very end.
 pub fn start(
     rt: &tokio::runtime::Handle,
     identity: Arc<DeviceIdentity>,
@@ -190,32 +218,273 @@ pub fn start(
 ) -> ClientHandle {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let input_sender = InputSender(input_tx.clone());
-    rt.spawn(async move {
-        let ev = events.clone();
-        let result = session(
-            identity,
-            cfg,
-            events,
-            on_frame,
-            input_rx,
-            cmd_rx,
-            input_sender,
+    rt.spawn(supervise(
+        identity,
+        cfg,
+        events,
+        Arc::new(Mutex::new(on_frame)),
+        input_rx,
+        cmd_rx,
+    ));
+    ClientHandle { input_tx, cmd_tx }
+}
+
+/// How one session attempt ended, as classified for the supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndKind {
+    /// The local user disconnected (or dropped the handle).
+    User,
+    /// The host ended the session deliberately (Goodbye, clean close).
+    Host,
+    /// Network loss: worth an automatic reconnection attempt.
+    Lost,
+    /// Rejection, protocol/pairing inconsistency or a local failure:
+    /// retrying would not help — or would paper over an attack signal.
+    Fatal,
+}
+
+/// The classified end of one session attempt.
+#[derive(Debug)]
+struct SessionOutcome {
+    kind: EndKind,
+    reason: String,
+    rejected: Option<RejectReason>,
+    /// How long the session had been established (`None` if it never
+    /// was). Drives the "stable session resets the backoff" rule.
+    established_for: Option<Duration>,
+    host_fingerprint: Option<Fingerprint>,
+    /// The host was paired during this attempt: later attempts can pin
+    /// it and skip the human SAS confirmation.
+    newly_paired: bool,
+}
+
+/// Facts a session records about itself while it runs, so that its end
+/// can be classified by [`classify`]: most error paths only carry a
+/// [`CoreError`], which does not say whether retrying makes sense.
+#[derive(Debug, Default)]
+struct SessionFacts {
+    connected_at: Option<Instant>,
+    host_fingerprint: Option<Fingerprint>,
+    newly_paired: bool,
+    /// Set at the break sites that know exactly how the session ended.
+    marker: Option<EndKind>,
+}
+
+fn classify(result: Result<String>, facts: &SessionFacts) -> SessionOutcome {
+    let base = SessionOutcome {
+        kind: EndKind::Lost,
+        reason: String::new(),
+        rejected: None,
+        established_for: facts.connected_at.map(|t| t.elapsed()),
+        host_fingerprint: facts.host_fingerprint,
+        newly_paired: facts.newly_paired,
+    };
+    match result {
+        Ok(reason) => SessionOutcome {
+            kind: facts.marker.unwrap_or(EndKind::Lost),
+            reason,
+            ..base
+        },
+        // The host still considers our previous session alive (its
+        // QUIC idle timeout has not fired yet): transient — the next
+        // attempt, a few seconds later, will find the slot free.
+        Err(CoreError::Rejected(RejectReason::Busy)) => SessionOutcome {
+            kind: EndKind::Lost,
+            reason: "the host is still ending the previous session".to_string(),
+            ..base
+        },
+        Err(CoreError::Rejected(r)) => SessionOutcome {
+            kind: EndKind::Fatal,
+            reason: r.to_string(),
+            rejected: Some(r),
+            ..base
+        },
+        Err(e) => SessionOutcome {
+            kind: facts.marker.unwrap_or(match e {
+                CoreError::Timeout(_) | CoreError::Net(_) => EndKind::Lost,
+                _ => EndKind::Fatal,
+            }),
+            reason: e.to_string(),
+            ..base
+        },
+    }
+}
+
+/// The supervisor loop behind [`start`]: session attempts, input/cmd
+/// pumps, and the reconnection policy.
+///
+/// Input and commands from the [`ClientHandle`] land on persistent
+/// channels; two pump tasks forward them to whichever attempt is
+/// currently running. Between attempts the slots are empty and input
+/// is *dropped* — the purge that keeps a key pressed before a drop
+/// from firing on the host after the reconnect (the host also releases
+/// everything on its side when a session ends).
+async fn supervise(
+    identity: Arc<DeviceIdentity>,
+    mut cfg: ClientConfig,
+    events: mpsc::UnboundedSender<ClientEvent>,
+    on_frame: Arc<Mutex<FrameCallback>>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
+) {
+    let attempt_input: Arc<Mutex<Option<mpsc::UnboundedSender<InputEvent>>>> =
+        Arc::new(Mutex::new(None));
+    let attempt_cmd: Arc<Mutex<Option<mpsc::UnboundedSender<Command>>>> =
+        Arc::new(Mutex::new(None));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    let input_pump = {
+        let attempt_input = attempt_input.clone();
+        let mut input_rx = input_rx;
+        tokio::spawn(async move {
+            while let Some(ev) = input_rx.recv().await {
+                let target = attempt_input.lock().ok().and_then(|s| s.clone());
+                if let Some(tx) = target {
+                    let _ = tx.send(ev);
+                }
+                // No live attempt: dropped on purpose (purge).
+            }
+        })
+    };
+    let cmd_pump = {
+        let attempt_cmd = attempt_cmd.clone();
+        let mut cmd_rx = cmd_rx;
+        tokio::spawn(async move {
+            loop {
+                match cmd_rx.recv().await {
+                    Some(Command::Disconnect) => {
+                        // Forward first, so the running attempt can
+                        // say Goodbye; then record the cancellation.
+                        let target = attempt_cmd.lock().ok().and_then(|s| s.clone());
+                        if let Some(tx) = target {
+                            let _ = tx.send(Command::Disconnect);
+                        }
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    Some(cmd) => {
+                        let target = attempt_cmd.lock().ok().and_then(|s| s.clone());
+                        if let Some(tx) = target {
+                            let _ = tx.send(cmd);
+                        }
+                    }
+                    // The handle is gone: same as a disconnect.
+                    None => {
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        })
+    };
+
+    let seed = random_nonce()
+        .map(|n| u64::from_be_bytes(n[..8].try_into().unwrap_or([0; 8])))
+        .unwrap_or_else(|_| unix_micros());
+    let mut tracker = crate::reconnect::ReconnectTracker::new(seed);
+    let mut ever_connected = false;
+    let mut reconnect_attempt = false;
+
+    let (reason, error, rejected) = loop {
+        let (a_input_tx, a_input_rx) = mpsc::unbounded_channel();
+        let (a_cmd_tx, a_cmd_rx) = mpsc::unbounded_channel();
+        if let Ok(mut s) = attempt_input.lock() {
+            *s = Some(a_input_tx.clone());
+        }
+        if let Ok(mut s) = attempt_cmd.lock() {
+            *s = Some(a_cmd_tx);
+        }
+        let out = session(
+            identity.clone(),
+            cfg.clone(),
+            events.clone(),
+            on_frame.clone(),
+            a_input_rx,
+            a_cmd_rx,
+            InputSender(a_input_tx),
+            reconnect_attempt,
         )
         .await;
-        let (reason, error, rejected) = match result {
-            Ok(r) => (r, false, None),
-            Err(CoreError::Rejected(r)) => (r.to_string(), true, Some(r)),
-            Err(e) => (e.to_string(), true, None),
-        };
-        tracing::info!(%reason, error, "client session ended");
-        let _ = ev.send(ClientEvent::Disconnected {
-            reason,
-            error,
-            rejected,
-        });
+        // The attempt is over: purge whatever input is still queued
+        // for it by emptying the slots (the channels die with it).
+        if let Ok(mut s) = attempt_input.lock() {
+            *s = None;
+        }
+        if let Ok(mut s) = attempt_cmd.lock() {
+            *s = None;
+        }
+
+        if out.established_for.is_some() {
+            ever_connected = true;
+        }
+        // A device paired during this attempt is pinned for the next
+        // ones: the host trusts it, so reconnection needs no human SAS
+        // confirmation on either side. (Without this, the still-active
+        // `Pairing` policy would ask both users to compare codes again
+        // after every drop.)
+        if out.newly_paired
+            && let Some(fp) = out.host_fingerprint
+        {
+            cfg.policy = ServerPolicy::Pinned(fp);
+        }
+
+        match out.kind {
+            EndKind::User | EndKind::Host => break (out.reason, false, None),
+            EndKind::Fatal => break (out.reason, true, out.rejected),
+            EndKind::Lost => {
+                if !ever_connected {
+                    // The first connection never came up: historical
+                    // behaviour — report promptly instead of retrying
+                    // for minutes against a host that may not exist.
+                    break (out.reason, true, None);
+                }
+                if *cancel_rx.borrow() {
+                    break ("disconnected".to_string(), false, None);
+                }
+                tracker.note_session_end(Instant::now(), out.established_for);
+                let Some((attempt, delay)) = tracker.next_attempt(Instant::now()) else {
+                    break (
+                        format!("{} (reconnection gave up after 5 minutes)", out.reason),
+                        true,
+                        None,
+                    );
+                };
+                tracing::info!(
+                    attempt,
+                    delay_ms = delay.as_millis(),
+                    reason = %out.reason,
+                    "connection lost; scheduling reconnection"
+                );
+                let _ = events.send(ClientEvent::Reconnecting {
+                    attempt,
+                    delay_ms: u32::try_from(delay.as_millis()).unwrap_or(u32::MAX),
+                    reason: out.reason.clone(),
+                });
+                reconnect_attempt = true;
+                // Interruptible backoff: a user disconnect aborts the
+                // wait instead of being noticed only afterwards.
+                let mut cancel = cancel_rx.clone();
+                let cancelled = tokio::select! {
+                    () = tokio::time::sleep(delay) => false,
+                    () = async {
+                        while !*cancel.borrow() && cancel.changed().await.is_ok() {}
+                    } => true,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    break ("disconnected".to_string(), false, None);
+                }
+            }
+        }
+    };
+
+    input_pump.abort();
+    cmd_pump.abort();
+    tracing::info!(%reason, error, "client session ended");
+    let _ = events.send(ClientEvent::Disconnected {
+        reason,
+        error,
+        rejected,
     });
-    ClientHandle { input_tx, cmd_tx }
 }
 
 #[derive(Debug)]
@@ -234,15 +503,47 @@ struct StatsState {
     frames_decoded: u32,
 }
 
-#[allow(clippy::too_many_lines)]
+/// One session attempt: runs [`session_flow`] and classifies how it
+/// ended for the supervisor.
+#[allow(clippy::too_many_arguments)]
 async fn session(
     identity: Arc<DeviceIdentity>,
     cfg: ClientConfig,
     events: mpsc::UnboundedSender<ClientEvent>,
-    on_frame: FrameCallback,
+    on_frame: Arc<Mutex<FrameCallback>>,
+    input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
+    input_sender: InputSender,
+    reconnect_attempt: bool,
+) -> SessionOutcome {
+    let mut facts = SessionFacts::default();
+    let result = session_flow(
+        identity,
+        cfg,
+        events,
+        on_frame,
+        input_rx,
+        cmd_rx,
+        input_sender,
+        &mut facts,
+        reconnect_attempt,
+    )
+    .await;
+    classify(result, &facts)
+}
+
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+async fn session_flow(
+    identity: Arc<DeviceIdentity>,
+    cfg: ClientConfig,
+    events: mpsc::UnboundedSender<ClientEvent>,
+    on_frame: Arc<Mutex<FrameCallback>>,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
     input_sender: InputSender,
+    facts: &mut SessionFacts,
+    reconnect_attempt: bool,
 ) -> Result<String> {
     let _ = events.send(ClientEvent::Connecting);
     let (endpoint, conn) = match cfg.plan {
@@ -252,7 +553,10 @@ async fn session(
                 r = timeout(Duration::from_secs(10), transport::connect(&endpoint, address, &identity, cfg.policy)) => {
                     r.map_err(|_| CoreError::Timeout("connecting to host"))??
                 }
-                _ = cmd_rx.recv() => return Ok("cancelled".into()),
+                _ = cmd_rx.recv() => {
+                    facts.marker = Some(EndKind::User);
+                    return Ok("cancelled".into());
+                }
             };
             (endpoint, conn)
         }
@@ -264,9 +568,25 @@ async fn session(
                 crate::relay::connect_via_relay(&id, relay, code, cfg.policy).await
             });
             let (endpoint, conn, path) = tokio::select! {
-                r = &mut task => r.map_err(|e| CoreError::Other(format!("relay connection task failed: {e}")))??,
+                r = &mut task => match r {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        // Relay unreachable, code unknown for now, …
+                        // a network-side failure: worth retrying when
+                        // this attempt is a reconnection.
+                        facts.marker = Some(EndKind::Lost);
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        facts.marker = Some(EndKind::Lost);
+                        return Err(CoreError::Other(format!(
+                            "relay connection task failed: {e}"
+                        )));
+                    }
+                },
                 _ = cmd_rx.recv() => {
                     task.abort();
+                    facts.marker = Some(EndKind::User);
                     return Ok("cancelled".into());
                 }
             };
@@ -347,6 +667,7 @@ async fn session(
                 Some(Command::ConfirmPairing(false) | Command::Disconnect) | None => {
                     reader.abort();
                     conn.close(close_code::NORMAL.into(), b"cancelled");
+                    facts.marker = Some(EndKind::User);
                     return Ok("cancelled".into());
                 }
             },
@@ -377,6 +698,9 @@ async fn session(
     };
     let decoder_name = video_decoder.name().into_owned();
     let newly_paired = code_shown;
+    facts.connected_at = Some(Instant::now());
+    facts.host_fingerprint = Some(host_fp);
+    facts.newly_paired = newly_paired;
     let _ = events.send(ClientEvent::Connected {
         decoder: decoder_name,
         host_name,
@@ -385,6 +709,9 @@ async fn session(
         displays,
         newly_paired,
     });
+    if reconnect_attempt {
+        let _ = events.send(ClientEvent::Reconnected);
+    }
 
     // Control writer / reader. The channel is created before the input
     // forwarder because gamepad events queued on the input channel are
@@ -426,6 +753,14 @@ async fn session(
             let _ = uni.finish();
         })
     };
+    // Start from a neutral input state: whatever was held when a
+    // previous session dropped must not fire on the host after a
+    // reconnect. The host also releases everything on its side when a
+    // session ends, so this is a belt-and-braces first message — the
+    // channel is FIFO, so it precedes any user input of this session.
+    // (Gamepads need no equivalent: they only ever send complete
+    // snapshots, refreshed by the gamepad thread's policy.)
+    input_sender.send(InputEvent::ReleaseAll);
     // Decoder thread.
     let stats = Arc::new(Mutex::new(StatsState {
         width: params.width,
@@ -495,7 +830,19 @@ async fn session(
             d = conn.read_datagram() => {
                 let d = match d {
                     Ok(d) => d,
-                    Err(e) => break describe_close(&e),
+                    Err(e) => {
+                        // A clean application close is the host ending
+                        // the session; anything else (timeout, reset,
+                        // transport failure) is a network loss.
+                        facts.marker = Some(
+                            if matches!(e, quinn::ConnectionError::ApplicationClosed(_)) {
+                                EndKind::Host
+                            } else {
+                                EndKind::Lost
+                            },
+                        );
+                        break describe_close(&e);
+                    }
                 };
                 bytes.record(Instant::now(), d.len() as u64);
                 if decode_failed.swap(false, Ordering::AcqRel) {
@@ -548,6 +895,7 @@ async fn session(
                                 request_key(&mut last_key_request, &ctl_tx);
                             }
                             Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                                facts.marker = Some(EndKind::Fatal);
                                 break "decoder stopped".to_string();
                             }
                         }
@@ -576,7 +924,10 @@ async fn session(
                 Some(ControlMessage::Ping { nonce }) => {
                     let _ = ctl_tx.send(ControlMessage::Pong { nonce });
                 }
-                Some(ControlMessage::Goodbye { reason }) => break format!("host: {reason}"),
+                Some(ControlMessage::Goodbye { reason }) => {
+                    facts.marker = Some(EndKind::Host);
+                    break format!("host: {reason}");
+                }
                 Some(_) => {}
                 None => break "control stream closed".to_string(),
             },
@@ -584,6 +935,7 @@ async fn session(
                 Some(Command::ConfirmPairing(_)) => {}
                 Some(Command::Disconnect) | None => {
                     let _ = ctl_tx.send(ControlMessage::Goodbye { reason: "disconnected".into() });
+                    facts.marker = Some(EndKind::User);
                     break "disconnected".to_string();
                 }
             },
@@ -701,7 +1053,7 @@ fn audio_playback_loop(
 fn decoder_loop(
     mut decoder: Box<dyn VideoDecoder>,
     rx: std_mpsc::Receiver<EncodedFrame>,
-    mut on_frame: FrameCallback,
+    on_frame: Arc<Mutex<FrameCallback>>,
     stats: Arc<Mutex<StatsState>>,
     failed: Arc<AtomicBool>,
 ) {
@@ -712,14 +1064,19 @@ fn decoder_loop(
         match decoder.decode(&f.data, &mut rgba) {
             Ok(Some((width, height))) => {
                 let decode_time = t0.elapsed();
-                on_frame(DecodedFrame {
-                    width,
-                    height,
-                    rgba: &rgba,
-                    frame_id: f.meta.frame_id,
-                    capture_timestamp_us: f.meta.timestamp_us,
-                    decode_time,
-                });
+                // The callback is shared with the supervisor so it can
+                // outlive individual attempts; only this thread calls
+                // it, so the lock is never contended.
+                if let Ok(mut cb) = on_frame.lock() {
+                    cb(DecodedFrame {
+                        width,
+                        height,
+                        rgba: &rgba,
+                        frame_id: f.meta.frame_id,
+                        capture_timestamp_us: f.meta.timestamp_us,
+                        decode_time,
+                    });
+                }
                 if let Ok(mut s) = stats.lock() {
                     s.decode.record_duration(decode_time);
                     s.end_to_end

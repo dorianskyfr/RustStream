@@ -432,6 +432,19 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
                 s.frames_dropped,
                 s.lost_packets
             ),
+            Some(ClientEvent::Reconnecting {
+                attempt,
+                delay_ms,
+                reason,
+            }) => {
+                println!(
+                    "Connection lost ({reason}); reconnecting in {:.1} s (attempt {attempt})…",
+                    f64::from(delay_ms) / 1000.0
+                );
+            }
+            Some(ClientEvent::Reconnected) => {
+                println!("Reconnected");
+            }
             Some(ClientEvent::Disconnected { reason, error, .. }) => {
                 println!("Disconnected: {reason}");
                 if error {

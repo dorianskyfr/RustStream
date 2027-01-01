@@ -802,6 +802,23 @@ impl App {
         match ev {
             ClientEvent::Connecting => {}
             ClientEvent::PairingCode(code) => self.ui.set_client_code(s(code)),
+            ClientEvent::Reconnecting {
+                attempt,
+                delay_ms,
+                reason,
+            } => {
+                // The session stays on screen (frozen last frame); only
+                // the banner changes. `Disconnected` still ends it all.
+                tracing::info!(attempt, delay_ms, %reason, "reconnecting");
+                self.ui.set_reconnecting(true);
+                self.ui.set_reconnecting_text(s(format!(
+                    "Connexion perdue — reconnexion dans {} s (tentative {attempt})…",
+                    delay_ms.div_ceil(1000)
+                )));
+            }
+            ClientEvent::Reconnected => {
+                self.ui.set_reconnecting(false);
+            }
             ClientEvent::Connected {
                 host_name,
                 host_fingerprint,
@@ -849,6 +866,7 @@ impl App {
                 self.settings.upsert_computer(saved);
                 self.save_settings();
                 let ui = &self.ui;
+                ui.set_reconnecting(false);
                 ui.set_connecting(false);
                 ui.set_client_code(s(""));
                 ui.set_session_title(s(&host_name));
@@ -944,6 +962,7 @@ impl App {
         }
         ui.set_in_session(false);
         ui.set_connecting(false);
+        ui.set_reconnecting(false);
         ui.set_client_code(s(""));
         ui.set_capture_paused(false);
         ui.set_remote_cursor_visible(false);

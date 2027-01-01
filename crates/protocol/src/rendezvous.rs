@@ -11,7 +11,7 @@
 //! host (rendezvous socket)  --- Register{code, fingerprint, candidates} --> relay
 //! host                      <-- Registered{token} ------------------------ relay
 //! host (QUIC socket)        --- Bind{token, Host} -----------------------> relay
-//! client (rendezvous sock.) --- Join{code, candidates} ------------------> relay
+//! client (rendezvous sock.) --- Join{code, fingerprint, candidates} ----> relay
 //! client                    <-- Joined{token} + Introduce{host addrs} ---- relay
 //! host                      <-- Introduce{client candidates} ----------- relay
 //! client (QUIC socket)      --- Bind{token, Client} ---------------------> relay
@@ -137,6 +137,15 @@ pub enum RendezvousMessage {
     /// host that published `code`.
     Join {
         code: [u8; CODE_LEN],
+        /// SHA-256 fingerprint of the client's device certificate.
+        /// Public information (the host sees it in the TLS handshake
+        /// anyway); the relay uses it for exactly one thing: letting
+        /// the *same* device reclaim the client slot of its session
+        /// after a reconnect — from a fresh rendezvous socket, hence a
+        /// new source address — while still refusing any other device.
+        /// It authenticates nothing: the session's TLS pinning / SAS
+        /// pairing remains the only authentication (see SECURITY.md).
+        client_fingerprint: [u8; 32],
         candidates: Vec<WireAddr>,
     },
     /// Relay → client: the client is joined to the session.
@@ -189,9 +198,9 @@ impl RendezvousMessage {
             Self::Register {
                 code, candidates, ..
             } => SessionCode::from_bytes(*code).is_some() && candidates_ok(candidates),
-            Self::Join { code, candidates } => {
-                SessionCode::from_bytes(*code).is_some() && candidates_ok(candidates)
-            }
+            Self::Join {
+                code, candidates, ..
+            } => SessionCode::from_bytes(*code).is_some() && candidates_ok(candidates),
             Self::Introduce {
                 peer_quic_addr,
                 peer_candidates,
@@ -314,6 +323,7 @@ mod tests {
             RendezvousMessage::Registered { token: [1u8; 16] },
             RendezvousMessage::Join {
                 code: SessionCode::normalize("XYZ-789").expect("code").to_bytes(),
+                client_fingerprint: [8u8; 32],
                 candidates: vec![],
             },
             RendezvousMessage::Joined { token: [2u8; 16] },
@@ -351,6 +361,7 @@ mod tests {
         // Code byte outside the alphabet.
         let bad_code = RendezvousMessage::Join {
             code: *b"ABC!23",
+            client_fingerprint: [0u8; 32],
             candidates: vec![],
         };
         let wire = postcard::to_allocvec(&bad_code).expect("encode");
@@ -358,6 +369,7 @@ mod tests {
         // Too many candidates.
         let many = RendezvousMessage::Join {
             code: SessionCode::normalize("ABC123").expect("code").to_bytes(),
+            client_fingerprint: [0u8; 32],
             candidates: vec![addr("10.0.0.1:47800"); MAX_CANDIDATES + 1],
         };
         let wire = postcard::to_allocvec(&many).expect("encode");

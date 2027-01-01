@@ -9,6 +9,8 @@
 //!   local input.
 //! * [`relay`]: Internet connectivity via a rendezvous relay (session
 //!   codes, NAT hole punching, relayed fallback).
+//! * [`reconnect`]: automatic-reconnection policy (backoff, budget,
+//!   stability reset) executed by the client supervisor.
 //! * [`relmouse`]: relative-mouse (pointer lock) state machine used by the
 //!   client UI.
 //! * [`settings`]: persisted preferences, saved computers and streaming
@@ -19,6 +21,7 @@ pub mod adapt;
 pub mod client;
 pub mod gamepad;
 pub mod host;
+pub mod reconnect;
 pub mod relay;
 pub mod relmouse;
 pub mod settings;

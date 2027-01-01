@@ -181,10 +181,14 @@ async fn handle(
                 Err(kind) => reply(socket, RendezvousMessage::RelayError { kind }, from).await,
             }
         }
-        RendezvousMessage::Join { code, candidates } => {
+        RendezvousMessage::Join {
+            code,
+            client_fingerprint,
+            candidates,
+        } => {
             let candidates: Vec<SocketAddr> =
                 candidates.into_iter().map(SocketAddr::from).collect();
-            match table.join(&code, candidates, from, now) {
+            match table.join(&code, client_fingerprint, candidates, from, now) {
                 Ok((token, intro)) => {
                     tracing::debug!(code = %code_str(&code), "client joined");
                     reply(socket, RendezvousMessage::Joined { token }, from).await;

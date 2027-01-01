@@ -6,7 +6,10 @@
 //!
 //! Rules (see ARCHITECTURE.md):
 //! * A session is created by a host `Register` and joined by exactly one
-//!   client `Join`. A second, different client is refused.
+//!   client `Join`. A second, different client is refused — but the
+//!   *same* client device (same fingerprint) may reclaim its slot from
+//!   a new rendezvous address, which is what an automatic reconnect
+//!   after a network drop looks like from here.
 //! * Forwarding starts once both peers have sent `Bind` from their QUIC
 //!   sockets; the relay then swaps opaque datagrams between the two
 //!   observed QUIC addresses. It never parses them.
@@ -45,6 +48,10 @@ struct Entry {
     host_rendezvous: SocketAddr,
     host_candidates: Vec<SocketAddr>,
     host_quic: Option<SocketAddr>,
+    /// Device fingerprint declared by the joined client. Only used to
+    /// recognise the same device reclaiming its slot (see [`Table::join`]);
+    /// it is public information and authenticates nothing by itself.
+    client_fingerprint: Option<[u8; 32]>,
     client_rendezvous: Option<SocketAddr>,
     client_candidates: Vec<SocketAddr>,
     client_quic: Option<SocketAddr>,
@@ -149,6 +156,7 @@ impl Table {
                 host_rendezvous: from,
                 host_candidates: truncate(candidates),
                 host_quic: None,
+                client_fingerprint: None,
                 client_rendezvous: None,
                 client_candidates: Vec::new(),
                 client_quic: None,
@@ -163,12 +171,26 @@ impl Table {
     }
 
     /// Handles a client `Join`. Returns the session token and the
-    /// `Introduce` message describing the host. A second, different
-    /// client is refused (`SessionFull`); the same client re-joining
-    /// refreshes its side (e.g. after a lost `Joined` reply).
+    /// `Introduce` message describing the host.
+    ///
+    /// Slot ownership: the first join claims the client slot with its
+    /// device fingerprint. After that, only that fingerprint may join:
+    /// * from the same rendezvous address — a plain refresh (e.g. after
+    ///   a lost `Joined` reply);
+    /// * from a *new* rendezvous address — a reconnect (fresh ephemeral
+    ///   socket, possible NAT rebinding). The slot is reclaimed: the
+    ///   rendezvous address and candidates are replaced and the bound
+    ///   QUIC address is forgotten, so the client must `Bind` again
+    ///   before anything is forwarded to it; the host's side is kept.
+    ///
+    /// Any other fingerprint is refused (`SessionFull`), from any
+    /// address. The fingerprint is public information, so this is a
+    /// rendezvous bookkeeping rule, not authentication — the session
+    /// itself stays gated by TLS pinning / SAS pairing end to end.
     pub fn join(
         &mut self,
         code: &Code,
+        client_fingerprint: [u8; 32],
         candidates: Vec<SocketAddr>,
         from: SocketAddr,
         now: Instant,
@@ -177,9 +199,22 @@ impl Table {
             .entries
             .get_mut(code)
             .ok_or(RelayErrorKind::UnknownCode)?;
-        match e.client_rendezvous {
-            Some(existing) if existing != from => return Err(RelayErrorKind::SessionFull),
-            _ => {}
+        match e.client_fingerprint {
+            None => {
+                e.client_fingerprint = Some(client_fingerprint);
+            }
+            Some(existing) if existing != client_fingerprint => {
+                return Err(RelayErrorKind::SessionFull);
+            }
+            Some(_) => {
+                if e.client_rendezvous != Some(from) {
+                    // Same device, new rendezvous address: reclaim.
+                    // The previously bound QUIC address belongs to the
+                    // dead connection; forwarding resumes only after
+                    // the client binds its new QUIC socket.
+                    e.client_quic = None;
+                }
+            }
         }
         e.client_rendezvous = Some(from);
         e.client_candidates = truncate(candidates);
@@ -325,6 +360,7 @@ mod tests {
         let (token, intro) = t
             .join(
                 &c,
+                [5u8; 32],
                 vec![a("192.168.0.5:50000")],
                 a("198.51.100.7:31000"),
                 now,
@@ -381,7 +417,13 @@ mod tests {
         let now = Instant::now();
         let mut t = Table::new(Duration::from_secs(120), 8);
         let err = t
-            .join(&code("ZZZ999"), vec![], a("198.51.100.7:31000"), now)
+            .join(
+                &code("ZZZ999"),
+                [5u8; 32],
+                vec![],
+                a("198.51.100.7:31000"),
+                now,
+            )
             .expect_err("no session");
         assert_eq!(err, RelayErrorKind::UnknownCode);
     }
@@ -421,15 +463,66 @@ mod tests {
     fn second_client_is_refused_but_first_may_rejoin() {
         let now = Instant::now();
         let (mut t, c) = setup(now);
-        t.join(&c, vec![], a("198.51.100.7:31000"), now)
+        t.join(&c, [5u8; 32], vec![], a("198.51.100.7:31000"), now)
             .expect("first join");
+        // A different device is refused, from a new address…
         let err = t
-            .join(&c, vec![], a("198.51.100.8:31000"), now)
+            .join(&c, [6u8; 32], vec![], a("198.51.100.8:31000"), now)
             .expect_err("second client");
         assert_eq!(err, RelayErrorKind::SessionFull);
-        // Same client re-joining (lost reply) is fine.
-        t.join(&c, vec![], a("198.51.100.7:31000"), now)
+        // …and even from the first client's own address (the address
+        // alone never owned the slot).
+        let err = t
+            .join(&c, [6u8; 32], vec![], a("198.51.100.7:31000"), now)
+            .expect_err("same address, other device");
+        assert_eq!(err, RelayErrorKind::SessionFull);
+        // Same device re-joining from the same address (lost reply).
+        t.join(&c, [5u8; 32], vec![], a("198.51.100.7:31000"), now)
             .expect("rejoin");
+    }
+
+    #[test]
+    fn same_device_reclaims_its_slot_from_a_new_address() {
+        let now = Instant::now();
+        let (mut t, c) = setup(now);
+        let token = [9u8; 16];
+        t.join(&c, [5u8; 32], vec![], a("198.51.100.7:31000"), now)
+            .expect("join");
+        t.bind(&token, Role::Host, a("203.0.113.1:47800"), now)
+            .expect("bind h");
+        t.bind(&token, Role::Client, a("198.51.100.7:52000"), now)
+            .expect("bind c");
+        assert!(t.forward(a("203.0.113.1:47800"), 100, now).is_some());
+
+        // The connection drops; the client reconnects from a fresh
+        // rendezvous socket (new source address) with the same device
+        // fingerprint: the slot is reclaimed with the same token.
+        let later = now + Duration::from_secs(20);
+        let (token2, _) = t
+            .join(
+                &c,
+                [5u8; 32],
+                vec![a("192.168.0.5:50001")],
+                a("198.51.100.7:31001"),
+                later,
+            )
+            .expect("reclaim");
+        assert_eq!(token2, token);
+        // The dead QUIC binding was forgotten: nothing is forwarded to
+        // the old client address until the client binds again.
+        assert_eq!(t.forward(a("203.0.113.1:47800"), 100, later), None);
+        // Re-bind from the new QUIC socket: forwarding resumes, and the
+        // introduction for the host now points at the new rendezvous
+        // address.
+        let (notify, _) = t
+            .bind(&token, Role::Client, a("198.51.100.7:53000"), later)
+            .expect("re-bind");
+        assert_eq!(notify, a("203.0.113.1:40000"));
+        assert_eq!(
+            t.forward(a("203.0.113.1:47800"), 100, later),
+            Some(a("198.51.100.7:53000"))
+        );
+        assert_eq!(t.client_rendezvous(&c), Some(a("198.51.100.7:31001")));
     }
 
     #[test]
@@ -437,7 +530,7 @@ mod tests {
         let t0 = Instant::now();
         let (mut t, c) = setup(t0);
         let token = [9u8; 16];
-        t.join(&c, vec![], a("198.51.100.7:31000"), t0)
+        t.join(&c, [5u8; 32], vec![], a("198.51.100.7:31000"), t0)
             .expect("join");
         t.bind(&token, Role::Host, a("203.0.113.1:47800"), t0)
             .expect("bind h");
@@ -460,7 +553,7 @@ mod tests {
         let now = Instant::now();
         let (mut t, c) = setup(now);
         let token = [9u8; 16];
-        t.join(&c, vec![], a("198.51.100.7:31000"), now)
+        t.join(&c, [5u8; 32], vec![], a("198.51.100.7:31000"), now)
             .expect("join");
         t.bind(&token, Role::Host, a("203.0.113.1:47800"), now)
             .expect("bind h");
