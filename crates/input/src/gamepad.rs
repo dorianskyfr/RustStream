@@ -70,7 +70,7 @@ pub fn host_gamepad_sink() -> Box<dyn GamepadSink> {
         match vigem::VigemSink::connect() {
             Ok(sink) => {
                 tracing::info!("ViGEmBus connected: remote gamepads enabled");
-                return Box::new(sink);
+                Box::new(sink)
             }
             Err(e) => {
                 tracing::warn!(
@@ -78,7 +78,7 @@ pub fn host_gamepad_sink() -> Box<dyn GamepadSink> {
                     "ViGEmBus unavailable: remote gamepads will be ignored \
                      (install the ViGEmBus driver to enable them; RustStream never installs drivers itself)"
                 );
-                return Box::new(UnavailableGamepadSink);
+                Box::new(UnavailableGamepadSink)
             }
         }
     }

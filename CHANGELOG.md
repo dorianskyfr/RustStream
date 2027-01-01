@@ -5,6 +5,18 @@ All notable changes to RustStream are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Windows CI/release builds: the bundled libopus (via `audiopus_sys`)
+  failed to configure under CMake 4.x, whose compatibility with
+  `cmake_minimum_required` below 3.5 was removed; `.cargo/config.toml`
+  now sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` for every cargo build
+  (also set in both workflows). This is what failed the first
+  `v1.0.0-rc1` release run at its Clippy step.
+- Two `needless_return` clippy errors in the Windows gamepad factory
+  (`crates/input`), which `-D warnings` turned into failures.
+
 ## [1.0.0-rc1] - 2027-01-01
 
 First release candidate of the 1.0 line. Everything below is implemented

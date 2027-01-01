@@ -1,0 +1,7 @@
+# audiopus_sys builds the bundled libopus with CMake. Its CMakeLists
+# declares a minimum version below 3.5, which CMake 4.x refuses by
+# default ("Compatibility with CMake < 3.5 has been removed"). Setting
+# the policy floor lets current CMake configure the bundled project
+# unchanged; older CMake versions ignore the variable.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
