@@ -202,3 +202,13 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
   pointer press (`Button` gained a `pressed` callback); version
   1.0.0-rc3 (2e3c6f9), CI green, Release run #53199841769 succeeded,
   rc3 DRAFT created the same way. Awaiting his hands-on retest.
+- Later that evening Dorian asked for automatic updates. Added a
+  self-updater to the desktop app (apps/desktop/src/update.rs):
+  checks published GitHub releases at startup and on demand
+  (Settings > About), banner + install action, downloads the
+  installer, verifies SHA-256 against the release's SHA256SUMS.txt
+  (the release workflow now attaches one), launches it silently and
+  exits. Stable builds stay on the stable channel. v1.0.0-rc4
+  (c8bdad7, includes the rc3 menu fix): CI green (Windows +
+  cargo-deny), Release run #53207175149 succeeded, rc4 DRAFT
+  created. First real auto-update test will be rc4 -> next release.
