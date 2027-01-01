@@ -11,4 +11,4 @@ La vérification automatique des licences des dépendances est faite en CI par `
 | ring | Apache-2.0 AND ISC | Notices. |
 | windows-rs | MIT / Apache-2.0 | Notices. |
 
-Aucun pilote n'est distribué à ce stade. Les pilotes USB (phase 4) feront l'objet d'un audit dédié (licence, signature, privilèges) avant toute intégration.
+Aucun pilote n'est distribué. L'audit USB de la phase 4 ([docs/validation/AUDIT-USB.md](validation/AUDIT-USB.md), 2027-01-01) a conclu au report de la redirection USB généraliste après la 1.0 : aucun pilote tiers n'est intégré ni distribué. À titre de trace : usbipd-win est GPL-3.0 (utilisable uniquement en processus séparé installé par l'utilisateur, jamais lié ni embarqué) et usbip-win2 est BSD-2-Clause (aucun obstacle de licence).
