@@ -18,8 +18,10 @@ pub enum Theme {
 /// Streaming profiles shown to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Profile {
-    /// Balanced defaults. Dynamic adaptation is not implemented yet: today
-    /// this is a fixed balanced configuration (see PROGRESS.md).
+    /// Balanced defaults. The profile's bitrate is the negotiated
+    /// ceiling: during a session, the host adapts the applied bitrate
+    /// downwards (and back up) from the client's reports — see
+    /// `crate::adapt` and PROGRESS.md.
     #[default]
     Auto,
     /// Latency first: lower bitrate, frame rate up to the display refresh.

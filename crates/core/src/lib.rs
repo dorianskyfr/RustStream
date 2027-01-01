@@ -1,5 +1,6 @@
 //! RustStream session engine.
 //!
+//! * [`adapt`]: adaptive bitrate policy driven by the client's reports.
 //! * [`host`]: accepts authenticated connections, runs pairing, and streams
 //!   the desktop (capture → encode → datagrams) while injecting remote input.
 //! * [`client`]: connects to a host, reassembles and decodes video, forwards
@@ -8,6 +9,7 @@
 //!   profiles.
 //! * [`AppContext`]: identity, trust store and paths shared by the UI and CLI.
 
+pub mod adapt;
 pub mod client;
 pub mod host;
 pub mod settings;
