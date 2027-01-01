@@ -28,16 +28,22 @@ async fn start_host(
     ctx: &AppContext,
     allow_pairing: bool,
 ) -> (HostHandle, mpsc::UnboundedReceiver<HostEvent>) {
+    start_host_sized(ctx, allow_pairing, W, H).await
+}
+
+async fn start_host_sized(
+    ctx: &AppContext,
+    allow_pairing: bool,
+    width: u32,
+    height: u32,
+) -> (HostHandle, mpsc::UnboundedReceiver<HostEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let cfg = HostConfig {
         encoder_preference: host::EncoderPreference::Software,
         device_name: "Test host".into(),
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         allow_pairing,
-        source: SourceKind::TestPattern {
-            width: W,
-            height: H,
-        },
+        source: SourceKind::TestPattern { width, height },
         input: InputMode::Ignore,
         pairing_timeout: Duration::from_secs(10),
     };
@@ -53,6 +59,15 @@ struct TestClient {
 }
 
 fn start_client(ctx: &AppContext, addr: SocketAddr, policy: ServerPolicy) -> TestClient {
+    start_client_with_request(ctx, addr, policy, Settings::default().stream_request(0))
+}
+
+fn start_client_with_request(
+    ctx: &AppContext,
+    addr: SocketAddr,
+    policy: ServerPolicy,
+    request: ruststream_protocol::StreamRequest,
+) -> TestClient {
     let (tx, rx) = mpsc::unbounded_channel();
     let frames = Arc::new(AtomicU32::new(0));
     let last_size = Arc::new(Mutex::new((0, 0)));
@@ -62,7 +77,7 @@ fn start_client(ctx: &AppContext, addr: SocketAddr, policy: ServerPolicy) -> Tes
         address: addr,
         policy,
         device_name: "Test client".into(),
-        request: Settings::default().stream_request(0),
+        request,
     };
     let handle = client::start(
         &tokio::runtime::Handle::current(),
@@ -101,6 +116,21 @@ async fn wait_connected(c: &mut TestClient) -> (bool, Option<String>) {
                 code = Some(s);
             }
             ClientEvent::Connected { newly_paired, .. } => return (newly_paired, code),
+            ClientEvent::Disconnected { reason, .. } => panic!("disconnected: {reason}"),
+            _ => {}
+        }
+    }
+}
+
+/// Like [`wait_connected`], but also returns the announced session params.
+async fn wait_connected_params(c: &mut TestClient) -> ruststream_protocol::SessionParams {
+    loop {
+        match next(&mut c.events).await {
+            ClientEvent::Connecting => {}
+            ClientEvent::PairingCode(_) => {
+                c.handle.confirm_pairing(true);
+            }
+            ClientEvent::Connected { params, .. } => return params,
             ClientEvent::Disconnected { reason, .. } => panic!("disconnected: {reason}"),
             _ => {}
         }
@@ -330,6 +360,43 @@ async fn client_in_pairing_mode_always_verifies_the_host() {
         }
     }
     assert_eq!(c.frames.load(Ordering::Relaxed), 0);
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_resolution_cap_is_applied_by_the_host() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host_ctx = context(&dir, "host");
+    let client_ctx = context(&dir, "client");
+    host_ctx
+        .trusted_clients
+        .lock()
+        .expect("lock")
+        .trust("Test client", client_ctx.identity.fingerprint())
+        .expect("trust");
+    // Host source is 1280x720; the client caps the stream at 640x360.
+    let (host, _host_rx) = start_host_sized(&host_ctx, false, 1280, 720).await;
+    let mut request = Settings::default().stream_request(0);
+    request.max_width = 640;
+    request.max_height = 360;
+    request.fps = 30;
+    let mut c = start_client_with_request(
+        &client_ctx,
+        host.local_addr(),
+        ServerPolicy::Pinned(host_ctx.identity.fingerprint()),
+        request,
+    );
+    let params = wait_connected_params(&mut c).await;
+    assert_eq!(
+        (params.width, params.height),
+        (640, 360),
+        "the host must announce the reduced size, not the native one"
+    );
+    // And the frames actually decoded on the client are at that size.
+    wait_frames(&c, 5).await;
+    assert_eq!(*c.last_size.lock().expect("lock"), (640, 360));
+    c.handle.disconnect();
+    assert_eq!(wait_disconnected(&mut c).await, "disconnected");
     host.shutdown().await;
 }
 
