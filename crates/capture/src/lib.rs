@@ -17,9 +17,11 @@ pub mod dxgi;
 mod pattern;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod rotate;
+mod scale;
 
 pub use pattern::TestPattern;
 pub use rotate::Rotation;
+pub use scale::{scale_bgra, target_size};
 
 /// One captured frame. `data` is BGRA8, `width * 4` bytes per row, and both
 /// dimensions are even (odd desktop sizes are cropped by one pixel because

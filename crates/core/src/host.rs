@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ruststream_capture::{CaptureError, DisplayDesc, FrameSource, TestPattern};
+use ruststream_capture::{CaptureError, DisplayDesc, FrameSource, TestPattern, target_size};
 pub use ruststream_codec::EncoderPreference;
 use ruststream_codec::{EncodeOutcome, EncoderSettings, VideoEncoder};
 use ruststream_input::{InjectBackend, Injector, NullBackend};
@@ -554,7 +554,19 @@ async fn run_session(
             return Err(reject(&conn, &mut send, RejectReason::HostError).await);
         }
     };
-    let (width, height) = opened.source.size();
+    let (src_width, src_height) = opened.source.size();
+    // The client may cap the streamed resolution; the host downscales
+    // before encoding and announces the reduced size, never the native one.
+    let (width, height) = target_size(src_width, src_height, req.max_width, req.max_height);
+    if (width, height) != (src_width, src_height) {
+        tracing::info!(
+            src_width,
+            src_height,
+            width,
+            height,
+            "streaming at the client's requested resolution cap"
+        );
+    }
     let refresh = opened
         .selected
         .as_ref()
@@ -638,6 +650,8 @@ async fn run_session(
             source: opened.source,
             encoder,
             params,
+            max_width: req.max_width,
+            max_height: req.max_height,
             stop: stop.clone(),
             keyframe: keyframe.clone(),
             events: video_tx,
@@ -733,6 +747,10 @@ struct VideoCtx {
     source: Box<dyn FrameSource>,
     encoder: Box<dyn VideoEncoder>,
     params: SessionParams,
+    /// The client's resolution cap from the session request (0 = no limit
+    /// on that axis), reapplied whenever the source size changes.
+    max_width: u32,
+    max_height: u32,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<VideoEvent>,
@@ -750,7 +768,12 @@ fn video_loop(mut c: VideoCtx) {
     let mut encode_w = Window::new(600);
     let mut rate = RateMeter::new(Duration::from_secs(1));
     let mut last_stats = Instant::now();
+    // Streamed (post-scale) size, announced in `params`; the source size is
+    // tracked separately so a mid-session source change re-derives the
+    // streamed size from the client's cap.
     let mut size = (c.params.width, c.params.height);
+    let mut src_size = c.source.size();
+    let mut scaled: Vec<u8> = Vec::new();
     let mut capture_errors = 0u32;
 
     while !c.stop.load(Ordering::Acquire) {
@@ -792,19 +815,39 @@ fn video_loop(mut c: VideoCtx) {
         let Some(frame) = c.source.last_frame() else {
             continue;
         };
-        if (frame.width, frame.height) != size {
-            size = (frame.width, frame.height);
-            c.params.width = frame.width;
-            c.params.height = frame.height;
-            let _ = c.events.send(VideoEvent::Resized(c.params));
-            force_key = true;
+        if (frame.width, frame.height) != src_size {
+            src_size = (frame.width, frame.height);
+            let streamed = target_size(frame.width, frame.height, c.max_width, c.max_height);
+            if streamed != size {
+                size = streamed;
+                c.params.width = size.0;
+                c.params.height = size.1;
+                let _ = c.events.send(VideoEvent::Resized(c.params));
+                force_key = true;
+            }
         }
         let timestamp_us =
             unix_micros().saturating_sub(frame.captured_at.elapsed().as_micros() as u64);
         let t0 = Instant::now();
+        // Downscale to the streamed size when the cap reduced it; the
+        // encoder only ever sees frames at `size`.
+        let (encode_data, enc_w, enc_h): (&[u8], u32, u32) = if (frame.width, frame.height) != size
+        {
+            ruststream_capture::scale_bgra(
+                frame.data,
+                frame.width,
+                frame.height,
+                &mut scaled,
+                size.0,
+                size.1,
+            );
+            (&scaled, size.0, size.1)
+        } else {
+            (frame.data, frame.width, frame.height)
+        };
         let outcome = c
             .encoder
-            .encode(frame.data, frame.width, frame.height, force_key, &mut bits);
+            .encode(encode_data, enc_w, enc_h, force_key, &mut bits);
         match outcome {
             Ok(EncodeOutcome::Encoded { keyframe }) => {
                 encode_w.record_duration(t0.elapsed());
