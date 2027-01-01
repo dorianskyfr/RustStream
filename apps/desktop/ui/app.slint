@@ -1026,6 +1026,17 @@ component SessionView inherits Rectangle {
     in property <image> frame;
     in property <int> stream-width;
     in property <int> stream-height;
+    // Remote cursor overlay: shape image plus its position normalised to
+    // 0..1 over the streamed image; shape size and hotspot are in host
+    // (stream) pixels and scaled by the same `fit` factor as the image.
+    in property <image> cursor-image;
+    in property <bool> cursor-visible;
+    in property <float> cursor-x;
+    in property <float> cursor-y;
+    in property <float> cursor-w;
+    in property <float> cursor-h;
+    in property <float> cursor-hotspot-x;
+    in property <float> cursor-hotspot-y;
     in property <string> session-title;
     in property <[StatLine]> stats;
     in property <[string]> remote-displays;
@@ -1066,6 +1077,9 @@ component SessionView inherits Rectangle {
         y: img.y;
         width: img.width;
         height: img.height;
+        // Once the remote cursor is drawn by the overlay, the local one
+        // would double it: hide it over the stream area.
+        mouse-cursor: root.cursor-visible ? none : default;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.move) {
                 root.pointer(self.mouse-x / self.width, self.mouse-y / self.height);
@@ -1087,6 +1101,16 @@ component SessionView inherits Rectangle {
             root.wheel(e.delta-x / 1px, e.delta-y / 1px);
             accept
         }
+    }
+
+    // Remote cursor, drawn above the video at the host pointer position.
+    if root.cursor-visible: Image {
+        source: root.cursor-image;
+        x: img.x + root.cursor-x * img.width - root.cursor-hotspot-x * root.fit * 1px;
+        y: img.y + root.cursor-y * img.height - root.cursor-hotspot-y * root.fit * 1px;
+        width: root.cursor-w * root.fit * 1px;
+        height: root.cursor-h * root.fit * 1px;
+        image-fit: fill;
     }
 
     // Hover target above a letterboxed image, so the toolbar can always be
@@ -1258,6 +1282,15 @@ export component AppWindow inherits Window {
     in property <image> frame;
     in property <int> stream-width: 16;
     in property <int> stream-height: 9;
+    // Remote cursor overlay state (forwarded to SessionView).
+    in property <image> cursor-image;
+    in property <bool> remote-cursor-visible;
+    in property <float> remote-cursor-x;
+    in property <float> remote-cursor-y;
+    in property <float> remote-cursor-w;
+    in property <float> remote-cursor-h;
+    in property <float> remote-cursor-hotspot-x;
+    in property <float> remote-cursor-hotspot-y;
     in property <string> session-title;
     in property <[string]> remote-displays;
     in property <int> remote-display;
@@ -1442,6 +1475,14 @@ export component AppWindow inherits Window {
         frame: root.frame;
         stream-width: root.stream-width;
         stream-height: root.stream-height;
+        cursor-image: root.cursor-image;
+        cursor-visible: root.remote-cursor-visible;
+        cursor-x: root.remote-cursor-x;
+        cursor-y: root.remote-cursor-y;
+        cursor-w: root.remote-cursor-w;
+        cursor-h: root.remote-cursor-h;
+        cursor-hotspot-x: root.remote-cursor-hotspot-x;
+        cursor-hotspot-y: root.remote-cursor-hotspot-y;
         session-title: root.session-title;
         stats: root.stats;
         remote-displays: root.remote-displays;
