@@ -7,6 +7,7 @@ members = [
     "crates/network",
     "crates/capture",
     "crates/codec",
+    "crates/audio",
     "crates/input",
     "crates/platform-windows",
     "crates/core",
@@ -27,6 +28,7 @@ ruststream-protocol = { path = "crates/protocol" }
 ruststream-telemetry = { path = "crates/telemetry" }
 ruststream-security = { path = "crates/security" }
 ruststream-network = { path = "crates/network" }
+ruststream-audio = { path = "crates/audio" }
 ruststream-capture = { path = "crates/capture" }
 ruststream-codec = { path = "crates/codec" }
 ruststream-input = { path = "crates/input" }
@@ -38,6 +40,7 @@ anyhow = "1"
 bytes = "1"
 directories = "6"
 openh264 = "0.9"
+opus = "0.3"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

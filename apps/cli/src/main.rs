@@ -476,6 +476,9 @@ async fn bench_loopback(mut args: Args) -> Result<()> {
     let mut request = Settings::default().stream_request(0);
     request.fps = fps;
     request.bitrate_kbps = bitrate;
+    // Benchmarks measure the video path only; the synthetic source has
+    // no audio anyway, but say so explicitly.
+    request.audio = false;
     // Per-frame measurements, recorded on the decoder thread after warm-up.
     let measuring = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let per_frame = Arc::new(std::sync::Mutex::new((

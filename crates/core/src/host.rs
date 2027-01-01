@@ -7,6 +7,9 @@
 //! * control reader / writer tasks (reliable bidirectional stream);
 //! * input task: applies remote input; dropping it releases every pressed
 //!   key and button.
+//! * `rs-host-audio` (OS thread, only when audio was negotiated): WASAPI
+//!   loopback capture → Opus encode → `send_datagram`. Its failure never
+//!   ends the session.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -20,6 +23,7 @@ use ruststream_input::{InjectBackend, Injector, NullBackend};
 use ruststream_network::stream::{recv_msg, send_msg};
 use ruststream_network::transport::{self, close_code};
 use ruststream_network::{Connection, Endpoint, NetError, RecvStream, SendStream};
+use ruststream_protocol::audio::AudioFrame;
 use ruststream_protocol::cursor::CursorPosition;
 use ruststream_protocol::video::FrameMeta;
 use ruststream_protocol::{
@@ -555,6 +559,10 @@ async fn run_session(
         return Err(reject(&conn, &mut send, RejectReason::NoCommonCodec).await);
     }
     let kind = shared.cfg.source.clone();
+    // Audio is only meaningful for a real desktop source: a synthetic
+    // pattern has no system sound, and loopback tests/benchmarks must
+    // not capture the machine's real audio.
+    let want_audio = req.audio && matches!(kind, SourceKind::Desktop);
     let opened = tokio::task::spawn_blocking(move || open_source(&kind, req.display, req.fps))
         .await
         .map_err(|e| CoreError::Other(e.to_string()))?;
@@ -597,6 +605,7 @@ async fn run_session(
         height,
         fps,
         bitrate_kbps: hello.request.bitrate_kbps.clamp(500, 500_000),
+        audio: want_audio,
     };
     let encoder = match ruststream_codec::create_encoder(EncoderSettings {
         width,
@@ -677,6 +686,24 @@ async fn run_session(
         std::thread::Builder::new()
             .name("rs-host-video".into())
             .spawn(move || video_loop(ctx))?
+    };
+    // Audio (negotiated only): a failure to spawn is logged by the
+    // thread itself or tolerated here — never a session failure.
+    let audio = if params.audio {
+        let conn = conn.clone();
+        let stop = stop.clone();
+        match std::thread::Builder::new()
+            .name("rs-host-audio".into())
+            .spawn(move || audio_loop(conn, stop))
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot spawn audio thread; session continues without audio");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let reason = loop {
@@ -760,6 +787,9 @@ async fn run_session(
     input.abort();
     let _ = input.await;
     let _ = tokio::task::spawn_blocking(move || video.join()).await;
+    if let Some(audio) = audio {
+        let _ = tokio::task::spawn_blocking(move || audio.join()).await;
+    }
     Ok(reason)
 }
 
@@ -776,6 +806,49 @@ pub(crate) fn describe_close(e: &quinn::ConnectionError) -> String {
         quinn::ConnectionError::TimedOut => "connection timed out".to_string(),
         quinn::ConnectionError::LocallyClosed => "closed".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Streams the host's system audio for one session: WASAPI loopback
+/// capture → Opus → datagrams (see `ruststream_audio`). Runs on the
+/// `rs-host-audio` thread and shares the session's `stop` flag.
+///
+/// Every failure mode — no output device, device unplugged mid-session,
+/// unsupported platform — only ends this thread, with a warning: the
+/// video session must never die because of audio.
+fn audio_loop(conn: Connection, stop: Arc<AtomicBool>) {
+    let mut encoder = match ruststream_audio::codec::OpusEncoder::new() {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(error = %e, "audio encoder unavailable; session continues without audio");
+            return;
+        }
+    };
+    let mut seq: u32 = 0;
+    let result = ruststream_audio::run_capture(&stop, |frame| match encoder.encode(frame) {
+        Ok(packet) => {
+            let datagram = AudioFrame {
+                seq,
+                timestamp_us: unix_micros(),
+                payload: packet,
+            };
+            seq = seq.wrapping_add(1);
+            if let Err(e) = ruststream_network::audio::send_audio(&conn, datagram)
+                && !matches!(
+                    e,
+                    NetError::Datagram(quinn::SendDatagramError::ConnectionLost(_))
+                )
+            {
+                tracing::debug!(error = %e, "audio datagram failed");
+            }
+        }
+        Err(e) => tracing::debug!(error = %e, "audio encode failed"),
+    });
+    match result {
+        Ok(()) => tracing::info!("audio capture stopped"),
+        Err(e) => {
+            tracing::warn!(error = %e, "audio capture ended; session continues without audio");
+        }
     }
 }
 

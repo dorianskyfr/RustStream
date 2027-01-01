@@ -398,6 +398,7 @@ impl App {
             ui.set_adv_bitrate(i32::try_from(a.bitrate_kbps / 1000).unwrap_or(20));
         }
         ui.set_allow_pairing(self.settings.allow_pairing);
+        ui.set_audio_enabled(self.settings.audio_enabled);
         ui.invoke_apply_theme();
         self.refresh_hosting();
         self.refresh_computers();
@@ -1019,6 +1020,13 @@ fn wire_callbacks(ui: &AppWindow) {
                 h.set_allow_pairing(v);
             }
             a.ui.set_allow_pairing(v);
+        });
+    });
+    ui.on_set_audio_enabled(|v| {
+        with_app(|a| {
+            a.settings.audio_enabled = v;
+            a.save_settings();
+            a.ui.set_audio_enabled(v);
         });
     });
     ui.on_stop_host_session(|| {

@@ -11,6 +11,7 @@ repository.workspace = true
 bytes.workspace = true
 directories.workspace = true
 quinn.workspace = true
+ruststream-audio.workspace = true
 ruststream-capture.workspace = true
 ruststream-codec.workspace = true
 ruststream-input.workspace = true

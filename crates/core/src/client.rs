@@ -2,6 +2,9 @@
 //!
 //! * The async task owns the QUIC connection: datagram reassembly, control
 //!   messages, statistics.
+//! * `rs-client-audio` (OS thread, only when audio was negotiated) drains
+//!   the audio jitter buffer through the Opus decoder into the default
+//!   render device. Its failure never ends the session.
 //! * `rs-client-decode` (OS thread) decodes frames and hands RGBA pictures to
 //!   the frame callback. Its input queue is tiny (3 frames): if decoding falls
 //!   behind, frames are dropped and a keyframe is requested rather than
@@ -369,6 +372,28 @@ async fn session(
             .spawn(move || decoder_loop(video_decoder, dec_rx, on_frame, stats, failed))?
     };
 
+    // Audio (negotiated only): incoming datagrams land in the jitter
+    // buffer; the playback thread drains it. Spawning is best-effort —
+    // a failure is logged and the session continues silently.
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    let audio_jitter = Arc::new(Mutex::new(ruststream_audio::jitter::JitterBuffer::default()));
+    let audio = if params.audio {
+        let jitter = audio_jitter.clone();
+        let stop = audio_stop.clone();
+        match std::thread::Builder::new()
+            .name("rs-client-audio".into())
+            .spawn(move || audio_playback_loop(jitter, stop))
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot spawn audio playback thread; session continues without audio");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut reasm = Reassembler::new(4);
     let mut awaiting_key = true;
     let mut last_key_request: Option<Instant> = None;
@@ -400,6 +425,17 @@ async fn session(
                 }
                 // Datagrams are dispatched on their kind byte *before* the
                 // video reassembler, which rejects unknown kinds.
+                if d.first().copied() == Some(ruststream_protocol::audio::KIND_AUDIO) {
+                    match ruststream_protocol::audio::AudioFrame::parse(&d) {
+                        Ok(f) => {
+                            if let Ok(mut jb) = audio_jitter.lock() {
+                                jb.push(f.seq, f.payload.to_vec());
+                            }
+                        }
+                        Err(e) => tracing::debug!(error = %e, "malformed audio datagram"),
+                    }
+                    continue;
+                }
                 if d.first().copied() == Some(ruststream_protocol::cursor::KIND_CURSOR) {
                     match ruststream_protocol::cursor::CursorPosition::parse(&d) {
                         Ok(p) => {
@@ -520,7 +556,63 @@ async fn session(
     conn.close(close_code::NORMAL.into(), reason.as_bytes());
     let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     let _ = tokio::task::spawn_blocking(move || decoder.join()).await;
+    audio_stop.store(true, Ordering::Release);
+    if let Some(audio) = audio {
+        let _ = tokio::task::spawn_blocking(move || audio.join()).await;
+        if let Ok(jb) = audio_jitter.lock() {
+            let s = jb.stats();
+            tracing::info!(
+                received = s.received,
+                played = s.played,
+                lost = s.lost,
+                late = s.late,
+                duplicates = s.duplicates,
+                "audio session stats"
+            );
+        }
+    }
     Ok(reason)
+}
+
+/// Plays the negotiated audio stream: drains the jitter buffer
+/// through the Opus decoder — PLC on a gap, silence when the buffer is
+/// empty — into the default render device (see `ruststream_audio`).
+/// Runs on the `rs-client-audio` thread; any failure only ends this
+/// thread, with a warning.
+fn audio_playback_loop(
+    jitter: Arc<Mutex<ruststream_audio::jitter::JitterBuffer>>,
+    stop: Arc<AtomicBool>,
+) {
+    use ruststream_audio::jitter::Pop;
+
+    let mut decoder = match ruststream_audio::codec::OpusDecoder::new() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "audio decoder unavailable; session continues without audio");
+            return;
+        }
+    };
+    let result = ruststream_audio::run_playback(&stop, |out| {
+        let pop = jitter.lock().map(|mut jb| jb.pop()).unwrap_or(Pop::Empty);
+        let frame = match pop {
+            Pop::Frame(packet) => match decoder.decode(&packet) {
+                Ok(f) => Some(*f),
+                Err(e) => {
+                    tracing::debug!(error = %e, "audio decode failed; concealing instead");
+                    decoder.conceal().ok().copied()
+                }
+            },
+            Pop::Conceal => decoder.conceal().ok().copied(),
+            Pop::Empty => None,
+        };
+        match frame {
+            Some(f) => out.copy_from_slice(&f),
+            None => out.fill(0.0),
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "audio playback ended; session continues without audio");
+    }
 }
 
 fn decoder_loop(
