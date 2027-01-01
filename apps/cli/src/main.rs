@@ -26,10 +26,11 @@ COMMANDS:
                                   Share this computer (pairing approved in the terminal).
                                   --relay also publishes a session code on a rendezvous
                                   relay, for clients connecting over the Internet
-    connect <ADDRESS> [--fingerprint HEX] [--seconds N]
+    connect <ADDRESS> [--fingerprint HEX] [--seconds N] [--export-session FILE]
     connect --relay ADDRESS --code CODE [--fingerprint HEX] [--seconds N]
                                   Headless client printing live statistics. The relay
-                                  form joins the host that published CODE on the relay
+                                  form joins the host that published CODE on the relay.
+                                  --export-session writes a JSON session report at the end
     bench-loopback [--size WxH] [--fps N] [--bitrate KBPS] [--seconds N] [--encoder auto|hardware|software] [--decoder auto|hardware|software]
                                   In-process host+client over 127.0.0.1 (synthetic frames)
     bench-capture [--display N] [--seconds N]
@@ -340,6 +341,9 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
         .map(|h| Fingerprint::from_hex(&h).context("invalid fingerprint"))
         .transpose()?;
     let seconds: u64 = args.parsed("--seconds", 0)?;
+    let export_session = args
+        .value("--export-session")?
+        .map(std::path::PathBuf::from);
     let relay_arg = args.value("--relay")?;
     let code_arg = args.value("--code")?;
     let plan = match (relay_arg, code_arg) {
@@ -375,6 +379,7 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
             policy: fp.map_or(ServerPolicy::Pairing, ServerPolicy::Pinned),
             device_name: settings.device_name.clone(),
             request: settings.stream_request(0),
+            session_export: export_session.clone(),
         },
         tx,
         Box::new(move |_| {
@@ -424,13 +429,21 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
                 );
             }
             Some(ClientEvent::Stats(s)) => println!(
-                "  {:.0} fps  {:.1} Mbit/s  rtt {:.1} ms  decode p50 {:.1} ms  dropped {}  lost pkts {}",
+                "  {:.0} fps  {:.1} Mbit/s  rtt {:.1} ms  decode p50 {:.1} ms  dropped {}  lost pkts {}{}",
                 s.fps,
                 s.bitrate_mbps,
                 s.rtt_ms,
                 ms(s.decode_us.p50),
                 s.frames_dropped,
-                s.lost_packets
+                s.lost_packets,
+                if s.estimated_display_latency_us.count > 0 {
+                    format!(
+                        "  display latency (est.) p50 {:.1} ms",
+                        ms(s.estimated_display_latency_us.p50)
+                    )
+                } else {
+                    String::new()
+                }
             ),
             Some(ClientEvent::Reconnecting {
                 attempt,
@@ -457,6 +470,9 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
         }
     }
     println!("Frames decoded: {}", frames.load(Ordering::Relaxed));
+    if let Some(path) = &export_session {
+        println!("Session export: {}", path.display());
+    }
     Ok(())
 }
 
@@ -542,6 +558,7 @@ async fn bench_loopback(mut args: Args) -> Result<()> {
             policy: ServerPolicy::Pinned(host_ctx.identity.fingerprint()),
             device_name: "bench client".into(),
             request,
+            session_export: None,
         },
         ctx_tx,
         Box::new(move |f| {

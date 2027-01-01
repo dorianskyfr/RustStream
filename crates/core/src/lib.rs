@@ -7,6 +7,9 @@
 //!   the desktop (capture → encode → datagrams) while injecting remote input.
 //! * [`client`]: connects to a host, reassembles and decodes video, forwards
 //!   local input.
+//! * [`clocksync`]: NTP-style estimation of the offset between the two
+//!   peers' monotonic clocks, behind the estimated display latency.
+//! * [`export`]: structured JSON report of a finished client session.
 //! * [`relay`]: Internet connectivity via a rendezvous relay (session
 //!   codes, NAT hole punching, relayed fallback).
 //! * [`reconnect`]: automatic-reconnection policy (backoff, budget,
@@ -19,6 +22,8 @@
 
 pub mod adapt;
 pub mod client;
+pub mod clocksync;
+pub mod export;
 pub mod gamepad;
 pub mod host;
 pub mod reconnect;
@@ -71,6 +76,19 @@ pub fn unix_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// Microseconds on this process's monotonic clock. The epoch is the
+/// first call in the process and is arbitrary: values are only
+/// comparable within this process, or with a peer's monotonic clock
+/// through the offset estimated by [`clocksync`]. Never slews or jumps
+/// backwards, unlike [`unix_micros`].
+pub fn monotonic_micros() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// On-disk locations.

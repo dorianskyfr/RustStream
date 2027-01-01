@@ -79,6 +79,7 @@ fn start_client_with_request(
         policy,
         device_name: "Test client".into(),
         request,
+        session_export: None,
     };
     let handle = client::start(
         &tokio::runtime::Handle::current(),
