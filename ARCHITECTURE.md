@@ -26,6 +26,7 @@ Dépendances unidirectionnelles : `protocol`, `security` et `telemetry` sont por
 | `telemetry` | Percentiles exacts sur fenêtre glissante, débits ; 100 % local |
 | `platform-windows` | DPAPI, énumération GPU, nom de machine, conscience DPI, timer 1 ms |
 | `core` | Sessions hôte/client, appairage, réglages persistants |
+| `relay` | Serveur de rendez-vous auto-hébergeable (`ruststream-relay`) : codes de session, introduction d'adresses, transfert opaque de datagrammes QUIC |
 
 ## Transport
 
@@ -42,7 +43,7 @@ Les lecteurs de flux tournent dans des tâches dédiées qui alimentent des cana
 
 Paramètres de transport : keep-alive 2 s, timeout d'inactivité 10 s, tampons de datagrammes bornés (2 Mo en émission). En congestion, Quinn abandonne les datagrammes les plus anciens : une image périmée est sacrifiée plutôt que de retarder la plus récente.
 
-### Protocole (v1)
+### Protocole (v2)
 
 Messages de contrôle encodés en postcard, préfixés par une longueur `u32` LE (max 64 Kio, vérifiée avant toute allocation). Chaque message décodé est validé sémantiquement (bornes de résolution, fps, débit, longueur des noms, caractères de contrôle).
 
@@ -58,6 +59,28 @@ Fragment vidéo (en-tête fixe de 18 octets, sans serde sur le chemin critique) 
 | 10–17 | horodatage de capture (µs Unix, horloge de l'hôte) |
 
 Réassemblage : au plus 4 images en cours ; **l'image la plus récente gagne** — dès qu'une image est complète, toute image plus ancienne incomplète est abandonnée. Un trou (`lost_before > 0`) sur une image non clé fait passer le client en attente d'image clé (demande limitée à une toutes les 250 ms).
+
+## Connexion par Internet : rendez-vous, perforation NAT, relais (phase 5)
+
+Quand le client ne peut pas joindre l'hôte directement, les deux postes passent par un **relais** auto-hébergeable (`ruststream-relay`, UDP 47802 par défaut, aucune persistance). Le protocole de rendez-vous est défini dans `crates/protocol/src/rendezvous.rs` (postcard, un message par datagramme, analyse stricte) ; la logique du relais est une table pure testée unitairement (`crates/relay/src/table.rs`) ; l'orchestration côté pairs vit dans `crates/core/src/relay.rs`.
+
+Chaque pair utilise **deux sockets** : un socket UDP éphémère de rendez-vous (messages du protocole) et le socket QUIC de son endpoint. L'adresse publique du socket QUIC — le mapping NAT que le relais doit connaître — ne peut pas être déclarée, seulement *observée* : chaque pair envoie donc au relais un datagramme `Bind` **depuis un clone du socket de son endpoint Quinn** (`transport::server_endpoint_shared` / `client_endpoint_dual`), ce qui prouve qu'il sort par le même socket local que le trafic QUIC.
+
+Flux :
+
+1. L'hôte envoie `Register{code, empreinte, candidats}` ; le relais répond `Registered{token}` ; l'hôte envoie `Bind{token, Host}` depuis son socket QUIC.
+2. Le client envoie `Join{code, candidats}` ; le relais répond `Joined{token}` + `Introduce{adresse QUIC observée de l'hôte, ses candidats}` et notifie l'hôte (`Introduce{candidats du client}`). Le client envoie `Bind{token, Client}` ; le relais retransmet à l'hôte l'adresse QUIC observée du client.
+3. Le client ouvre sa connexion QUIC **vers l'adresse du relais** : le relais transfère les paquets entre les deux adresses QUIC liées (table par code, expiration 120 s renouvelée par le trafic, plafonds : 4 096 octets/paquet, 30 000 paquets/s et 25 Mo/s par session). L'hôte accepte la connexion comme une connexion ordinaire — son pair est l'adresse du relais — et la session (TLS, appairage, flux) est strictement identique au cas direct.
+4. **Perforation NAT** (en parallèle, avant tout `Hello`) : le client tente une connexion QUIC directe vers l'adresse publique observée de l'hôte puis ses candidats déclarés (plan d'essais pur et testé : adresse observée d'abord, candidats du même LAN apparent ensuite ; fenêtre de 6 s, un essai toutes les 1,2 s). L'hôte, dès l'introduction, lance une connexion-sonde vers l'adresse observée du client pour ouvrir le mapping de son propre NAT (l'endpoint du client est dual : il peut recevoir cette sonde, qu'il refuse — seuls ses paquets comptent). Si une connexion directe **initiée par le client** aboutit dans la fenêtre, la connexion relayée est fermée et la session démarre sur la directe ; sinon elle reste relayée. Le choix du chemin a lieu entièrement avant la poignée de main de session : ni `host.rs` ni le reste de `client.rs` ne savent quel chemin a gagné.
+
+Limites du mécanisme, assumées et documentées :
+
+- Côté hôte, une session relayée apparaît venir de l'adresse du relais : la limitation des tentatives (par IP) est partagée entre tous les clients d'un même relais.
+- Pas de migration en cours de session : le chemin est choisi à la connexion ; si le NAT réassigne un mapping en pleine session relayée, la connexion QUIC meurt (timeout d'inactivité) et il faut se reconnecter.
+- Le client doit pouvoir joindre le relais en UDP sortant ; les NAT à mapping dépendant de la destination pour les deux postes à la fois (cas les plus durs) resteront sur le chemin relayé — c'est exactement son rôle.
+- Le code de session (30 bits) est un identifiant de rendez-vous, pas un authentifiant : voir SECURITY.md.
+
+**État de validation** : logique pure testée unitairement (codes, messages, table du relais, plan de perforation), binaires compilés, **aucun essai réseau réel** — ni en boucle locale (UDP bloqué dans la VM de développement du 2027-01-01) ni par Internet. Validation à faire : deux machines + un relais sur VPS (voir PROGRESS.md).
 
 ## Pipeline vidéo (état actuel)
 

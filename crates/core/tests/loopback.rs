@@ -46,6 +46,7 @@ async fn start_host_sized(
         source: SourceKind::TestPattern { width, height },
         input: InputMode::Ignore,
         pairing_timeout: Duration::from_secs(10),
+        relay: None,
     };
     let handle = host::start(ctx, cfg, tx).await.expect("host start");
     (handle, rx)
@@ -74,7 +75,7 @@ fn start_client_with_request(
     let (f, s) = (frames.clone(), last_size.clone());
     let cfg = ClientConfig {
         decoder_preference: client::DecoderPreference::Software,
-        address: addr,
+        plan: client::ConnectPlan::Direct(addr),
         policy,
         device_name: "Test client".into(),
         request,

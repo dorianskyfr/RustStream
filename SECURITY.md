@@ -9,6 +9,7 @@
 | Homme du milieu à l'appairage | Code de 6 chiffres (SAS) dérivé des deux empreintes **et de nombres aléatoires frais échangés par engagement/révélation**, affiché sur les deux écrans ; **les deux utilisateurs doivent confirmer**. Un attaquant ne peut pas choisir le code : 1 chance sur 1 000 000 par tentative, tentatives limitées |
 | Usurpation d'un hôte connu | Empreinte de l'hôte épinglée côté client : la poignée TLS échoue si le certificat change |
 | Faux hôte annoncé sur le LAN | Les balises de découverte ne sont pas authentifiées et ne servent que d'indice ; un hôte inconnu impose toujours l'appairage avec confirmation locale du code |
+| Relais de rendez-vous malveillant ou compromis | Le relais ne voit que les adresses IP, les codes de session et des paquets QUIC chiffrés de bout en bout : il ne peut ni lire ni modifier le contenu (TLS 1.3 + épinglage d'empreinte / appairage SAS inchangés). Il peut au pire refuser le service ou mettre les deux pairs en relation — l'appairage reste le garde-fou. Voir « Relais de rendez-vous » ci-dessous |
 | Force brute sur l'appairage | 5 échecs max par adresse IP et par minute ; délai d'approbation 60 s |
 | Messages malformés | Taille bornée avant allocation, rejet des octets résiduels, validation sémantique de chaque message, en-têtes vidéo vérifiés |
 | Vol de la clé privée | Clé chiffrée par DPAPI (liée au compte Windows), entropie propre à l'application |
@@ -25,8 +26,17 @@
 ## Exposition réseau
 
 - Rien n'écoute tant que « Partager » est désactivé (défaut).
-- Aucune ouverture automatique de port (pas d'UPnP). La traversée NAT et le relais (phase 5) seront optionnels.
+- Aucune ouverture automatique de port (pas d'UPnP). La traversée NAT et le relais (phase 5) sont **optionnels et désactivés par défaut** : rien n'est publié sur un relais tant que l'utilisateur n'a pas activé l'option et renseigné l'adresse d'un relais.
 - Aucune télémétrie : les statistiques restent locales.
+
+## Relais de rendez-vous (phase 5)
+
+Pour les connexions par Internet quand aucun des deux postes n'est joignable directement, un relais (`ruststream-relay`, auto-hébergeable) joue deux rôles bornés :
+
+- **Rendez-vous** : l'hôte publie un **code de session à 6 caractères** ; le client le saisit pour être présenté. Ce code est un *identifiant de rendez-vous*, **pas un secret d'authentification** : le connaître ne donne accès à rien. L'hôte exige ensuite l'appairage SAS ou un appareil déjà autorisé, exactement comme en direct. Le relais expire les codes au bout de 120 s d'inactivité, refuse les collisions et n'accepte qu'un seul client par session.
+- **Transfert** : si la perforation NAT échoue, le relais transfère les datagrammes QUIC entre les deux postes sans jamais les interpréter. Le chiffrement et l'authentification restent de bout en bout ; côté hôte, le pair vu est l'adresse du relais (la limitation des tentatives d'appairage s'applique donc par adresse de relais, partagée entre ses utilisateurs).
+
+Ce que le relais apprend : les adresses IP des deux postes, les codes de session, l'empreinte publique de l'hôte, et le volume/horaires du trafic transféré. Il ne stocke rien sur disque. **Recommandation : auto-héberger son relais** (une commande, sur un VPS par exemple) plutôt que d'utiliser celui d'un tiers. Le transfert est plafonné par session (taille et débit) pour que le relais ne serve pas d'amplificateur de trafic.
 
 ## Journaux
 

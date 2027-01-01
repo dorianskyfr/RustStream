@@ -4465,6 +4465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruststream-relay"
+version = "0.1.0"
+dependencies = [
+ "ruststream-protocol",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ruststream-security"
 version = "0.1.0"
 dependencies = [

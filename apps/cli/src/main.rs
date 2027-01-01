@@ -22,10 +22,14 @@ USAGE:
 
 COMMANDS:
     info                          Device fingerprint, displays and GPUs
-    host [--port N] [--view-only] [--pattern WxH] [--no-pairing]
-                                  Share this computer (pairing approved in the terminal)
+    host [--port N] [--view-only] [--pattern WxH] [--no-pairing] [--relay ADDRESS]
+                                  Share this computer (pairing approved in the terminal).
+                                  --relay also publishes a session code on a rendezvous
+                                  relay, for clients connecting over the Internet
     connect <ADDRESS> [--fingerprint HEX] [--seconds N]
-                                  Headless client printing live statistics
+    connect --relay ADDRESS --code CODE [--fingerprint HEX] [--seconds N]
+                                  Headless client printing live statistics. The relay
+                                  form joins the host that published CODE on the relay
     bench-loopback [--size WxH] [--fps N] [--bitrate KBPS] [--seconds N] [--encoder auto|hardware|software] [--decoder auto|hardware|software]
                                   In-process host+client over 127.0.0.1 (synthetic frames)
     bench-capture [--display N] [--seconds N]
@@ -236,6 +240,13 @@ async fn host_cmd(mut args: Args) -> Result<()> {
         .value("--pattern")?
         .map(|s| parse_size(&s))
         .transpose()?;
+    let relay = args
+        .value("--relay")?
+        .map(|a| {
+            let a = parse_address(&a).context("invalid relay address")?;
+            tokio::task::block_in_place(|| resolve(&a)).context("cannot resolve relay address")
+        })
+        .transpose()?;
     args.finish()?;
     let ctx = load_context()?;
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -244,6 +255,7 @@ async fn host_cmd(mut args: Args) -> Result<()> {
         device_name: ruststream_core::default_device_name(),
         bind: SocketAddr::from(([0, 0, 0, 0], port)),
         allow_pairing: !no_pairing,
+        relay,
         source: match pattern {
             Some((width, height)) => SourceKind::TestPattern { width, height },
             None => SourceKind::Desktop,
@@ -277,6 +289,10 @@ async fn host_cmd(mut args: Args) -> Result<()> {
                 }
             }
             ev = rx.recv() => match ev {
+                Some(HostEvent::RelayRegistered { relay, code }) => {
+                    println!("\nInternet access via relay {relay} — session code {code}");
+                    println!("Clients join with: ruststream-cli connect --relay {relay} --code {code}");
+                }
                 Some(HostEvent::PairingRequest(req)) => {
                     if pending.is_some() {
                         // One request at a time; the other device can retry.
@@ -324,11 +340,27 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
         .map(|h| Fingerprint::from_hex(&h).context("invalid fingerprint"))
         .transpose()?;
     let seconds: u64 = args.parsed("--seconds", 0)?;
-    let address = args.0.first().cloned().context("missing ADDRESS")?;
-    args.0.remove(0);
+    let relay_arg = args.value("--relay")?;
+    let code_arg = args.value("--code")?;
+    let plan = match (relay_arg, code_arg) {
+        (Some(relay), Some(code)) => {
+            let code = ruststream_core::protocol::rendezvous::SessionCode::normalize(&code)
+                .context("invalid session code (6 characters, e.g. ABC-123)")?;
+            let relay = parse_address(&relay).context("invalid relay address")?;
+            let relay = tokio::task::spawn_blocking(move || resolve(&relay)).await??;
+            client::ConnectPlan::Relay { relay, code }
+        }
+        (Some(_), None) => bail!("--relay requires --code"),
+        (None, Some(_)) => bail!("--code requires --relay"),
+        (None, None) => {
+            let address = args.0.first().cloned().context("missing ADDRESS")?;
+            args.0.remove(0);
+            let address = parse_address(&address).context("invalid address")?;
+            let addr = tokio::task::spawn_blocking(move || resolve(&address)).await??;
+            client::ConnectPlan::Direct(addr)
+        }
+    };
     args.finish()?;
-    let address = parse_address(&address).context("invalid address")?;
-    let addr = tokio::task::spawn_blocking(move || resolve(&address)).await??;
     let ctx = load_context()?;
     let settings = Settings::load(&ctx.paths.settings())?;
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -339,7 +371,7 @@ async fn connect_cmd(mut args: Args) -> Result<()> {
         ctx.identity.clone(),
         ClientConfig {
             decoder_preference: client::DecoderPreference::Auto,
-            address: addr,
+            plan,
             policy: fp.map_or(ServerPolicy::Pairing, ServerPolicy::Pinned),
             device_name: settings.device_name.clone(),
             request: settings.stream_request(0),
@@ -468,6 +500,7 @@ async fn bench_loopback(mut args: Args) -> Result<()> {
             },
             input: InputMode::Ignore,
             pairing_timeout: Duration::from_secs(1),
+            relay: None,
         },
         htx,
     )
@@ -491,7 +524,7 @@ async fn bench_loopback(mut args: Args) -> Result<()> {
         &tokio::runtime::Handle::current(),
         client_ctx.identity.clone(),
         ClientConfig {
-            address: host.local_addr(),
+            plan: client::ConnectPlan::Direct(host.local_addr()),
             decoder_preference,
             policy: ServerPolicy::Pinned(host_ctx.identity.fingerprint()),
             device_name: "bench client".into(),

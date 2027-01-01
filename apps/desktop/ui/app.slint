@@ -410,6 +410,7 @@ component ComputerPicker {
 component ShareCard inherits Card {
     in property <bool> hosting;
     in property <string> local-address;
+    in property <string> relay-code;
     in property <string> host-session-peer;
     callback set-hosting(bool);
     callback stop-host-session();
@@ -448,6 +449,12 @@ component ShareCard inherits Card {
                 font-weight: 700;
                 overflow: elide;
             }
+            if root.hosting && root.relay-code != "" && root.host-session-peer == "": Text {
+                text: "Code Internet (relais) : " + root.relay-code;
+                color: Theme.text-muted;
+                font-size: Theme.font-s;
+                overflow: elide;
+            }
             // Status strip: full gradient when sharing (not a progress bar).
             Rectangle {
                 height: 4px;
@@ -482,6 +489,7 @@ component HomePage {
     in property <string> device-name;
     in property <string> fingerprint;
     in property <string> local-address;
+    in property <string> relay-code;
     in property <bool> hosting;
     in property <string> host-session-peer;
     in property <[ComputerItem]> computers;
@@ -620,6 +628,7 @@ component HomePage {
                 ShareCard {
                     hosting: root.hosting;
                     local-address: root.local-address;
+                    relay-code: root.relay-code;
                     host-session-peer: root.host-session-peer;
                     set-hosting(v) => { root.set-hosting(v); }
                     stop-host-session => { root.stop-host-session(); }
@@ -872,6 +881,8 @@ component SettingsPage {
     in property <bool> hosting;
     in property <bool> allow-pairing;
     in property <bool> audio-enabled;
+    in-out property <bool> relay-enabled;
+    in-out property <string> relay-address;
     in property <int> port;
     in property <[TrustedItem]> trusted;
     in property <string> device-name;
@@ -881,6 +892,8 @@ component SettingsPage {
     callback set-hosting(bool);
     callback set-allow-pairing(bool);
     callback set-audio-enabled(bool);
+    callback set-relay-enabled(bool);
+    callback set-relay-address(string);
     callback revoke(string);
     callback rename-device(string);
     callback set-dark(bool);
@@ -1007,6 +1020,34 @@ component SettingsPage {
                             label: "Son de l'ordinateur distant";
                             checked: root.audio-enabled;
                             toggled(v) => { root.set-audio-enabled(v); }
+                        }
+                    }
+                }
+            }
+
+            SectionTitle { text: "ACCÈS PAR INTERNET (RELAIS)"; }
+            Card {
+                VerticalLayout {
+                    SettingRow {
+                        title: "Publier sur un relais";
+                        description: "Quand le partage est actif, cet ordinateur s'enregistre auprès du relais ci-dessous et reçoit un code de session à 6 caractères : un client peut alors le joindre par Internet avec ce code (l'appairage reste obligatoire). Le relais ne voit que des paquets chiffrés. Appliqué au prochain partage.";
+                        Toggle {
+                            label: "Publier sur un relais";
+                            checked: root.relay-enabled;
+                            toggled(v) => { root.set-relay-enabled(v); }
+                        }
+                    }
+                    Divider { }
+                    SettingRow {
+                        title: "Adresse du relais";
+                        description: "Serveur « ruststream-relay », de préférence auto-hébergé. Sert aussi aux connexions par code saisies dans « Ajouter un ordinateur ».";
+                        relay-edit := LineEdit {
+                            width: 220px;
+                            text: root.relay-address;
+                            placeholder-text: "ex. relais.exemple.fr:47802";
+                            accessible-label: "Adresse du relais";
+                            accepted(text) => { root.set-relay-address(text); }
+                            edited(text) => { root.set-relay-address(text); }
                         }
                     }
                 }
@@ -1297,9 +1338,12 @@ export component AppWindow inherits Window {
     in property <string> fingerprint;
     in property <string> fingerprint-full;
     in property <string> local-address;
+    in property <string> relay-code;
     in property <bool> hosting;
     in property <bool> allow-pairing;
     in property <bool> audio-enabled;
+    in-out property <bool> relay-enabled;
+    in-out property <string> relay-address;
     in property <int> port;
     in property <string> host-session-peer;
     in property <[ComputerItem]> computers;
@@ -1349,10 +1393,12 @@ export component AppWindow inherits Window {
 
     callback connect(string);
     callback remove-computer(string);
-    callback add-computer(string);
+    callback add-computer(string, string);
     callback set-hosting(bool);
     callback set-allow-pairing(bool);
     callback set-audio-enabled(bool);
+    callback set-relay-enabled(bool);
+    callback set-relay-address(string);
     callback stop-host-session();
     callback revoke(string);
     callback rename-device(string);
@@ -1394,6 +1440,7 @@ export component AppWindow inherits Window {
             device-name: root.device-name;
             fingerprint: root.fingerprint;
             local-address: root.local-address;
+            relay-code: root.relay-code;
             hosting: root.hosting;
             host-session-peer: root.host-session-peer;
             computers: root.computers;
@@ -1432,6 +1479,8 @@ export component AppWindow inherits Window {
             hosting: root.hosting;
             allow-pairing: root.allow-pairing;
             audio-enabled: root.audio-enabled;
+            relay-enabled <=> root.relay-enabled;
+            relay-address <=> root.relay-address;
             port: root.port;
             trusted: root.trusted;
             device-name: root.device-name;
@@ -1441,6 +1490,8 @@ export component AppWindow inherits Window {
             set-hosting(v) => { root.set-hosting(v); }
             set-allow-pairing(v) => { root.set-allow-pairing(v); }
             set-audio-enabled(v) => { root.set-audio-enabled(v); }
+            set-relay-enabled(v) => { root.set-relay-enabled(v); }
+            set-relay-address(t) => { root.set-relay-address(t); }
             revoke(id) => { root.revoke(id); }
             rename-device(n) => { root.rename-device(n); }
             set-dark(v) => { root.set-dark(v); }
@@ -1583,19 +1634,27 @@ export component AppWindow inherits Window {
     if root.add-open: Dialog {
         title: "Ajouter un ordinateur";
         Text {
-            text: "Saisissez l'adresse IP ou le nom de l'ordinateur sur lequel « Partager » est activé.";
+            text: "Saisissez l'adresse IP ou le nom de l'ordinateur sur lequel « Partager » est activé. Pour un ordinateur joint par Internet, saisissez plutôt son code de session (l'adresse devient alors celle du relais, ou celle des Paramètres si le champ est vide).";
             color: Theme.text-muted;
             font-size: Theme.font-s;
             wrap: word-wrap;
         }
         address := LineEdit {
             placeholder-text: "ex. 192.168.1.20";
-            accessible-label: "Adresse de l'ordinateur";
+            accessible-label: "Adresse de l'ordinateur ou du relais";
             accepted(text) => {
                 root.add-open = false;
-                root.add-computer(text);
+                root.add-computer(text, code.text);
             }
             init => { self.focus(); }
+        }
+        code := LineEdit {
+            placeholder-text: "Code de session (optionnel) : ABC-123";
+            accessible-label: "Code de session";
+            accepted(text) => {
+                root.add-open = false;
+                root.add-computer(address.text, text);
+            }
         }
         HorizontalLayout {
             alignment: end;
@@ -1607,10 +1666,10 @@ export component AppWindow inherits Window {
             Button {
                 text: "Se connecter";
                 primary: true;
-                enabled: address.text != "";
+                enabled: address.text != "" || code.text != "";
                 clicked => {
                     root.add-open = false;
-                    root.add-computer(address.text);
+                    root.add-computer(address.text, code.text);
                 }
             }
         }
