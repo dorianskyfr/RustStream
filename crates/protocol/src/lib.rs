@@ -14,11 +14,15 @@
 //! * **Cursor** — unreliable QUIC datagrams carrying the host pointer
 //!   position ([`cursor`]); the newest update wins. The pointer shape, which
 //!   is rare and must not be lost, travels on the control stream.
+//! * **Audio** — unreliable QUIC datagrams carrying one Opus frame each
+//!   ([`audio`]); loss is concealed by the decoder (PLC) after a short
+//!   jitter buffer, never retransmitted.
 //!
 //! Stream messages are encoded with `postcard` and framed with a little-endian
 //! `u32` length prefix ([`framing`]). Video datagrams use a fixed binary header
 //! so that the hot path never goes through serde.
 
+pub mod audio;
 pub mod control;
 pub mod cursor;
 pub mod framing;

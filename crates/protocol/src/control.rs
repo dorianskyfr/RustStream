@@ -52,6 +52,14 @@ pub struct StreamRequest {
     pub bitrate_kbps: u32,
     /// Codecs the client can decode, in order of preference.
     pub codecs: Vec<VideoCodec>,
+    /// Whether the client wants the host's system audio (Opus over
+    /// datagrams, fixed 48 kHz stereo format — see [`crate::audio`]).
+    ///
+    /// Appended at the end of the struct. `PROTOCOL_VERSION` is
+    /// deliberately *not* bumped: pre-1.0 both peers are always upgraded
+    /// together, so the changed postcard layout never crosses versions
+    /// in practice (same reasoning as `ControlMessage::CursorShape`).
+    pub audio: bool,
 }
 
 /// First message sent by the client.
@@ -86,6 +94,10 @@ pub struct SessionParams {
     pub height: u32,
     pub fps: u16,
     pub bitrate_kbps: u32,
+    /// Whether the host streams its system audio in this session (the
+    /// client asked for it and the host accepted). Appended at the end;
+    /// `PROTOCOL_VERSION` unchanged, see [`StreamRequest::audio`].
+    pub audio: bool,
 }
 
 /// Why a host refused a session.
@@ -329,6 +341,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 20_000,
             codecs: vec![VideoCodec::H264],
+            audio: true,
         }
     }
 

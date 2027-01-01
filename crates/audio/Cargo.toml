@@ -1,0 +1,28 @@
+[package]
+name = "ruststream-audio"
+description = "Audio pipeline for RustStream: Opus codec, jitter buffer, WASAPI capture/playback on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opus.workspace = true
+ruststream-protocol.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+]
+
+[lints]
+workspace = true

@@ -871,6 +871,7 @@ component PerformancePage {
 component SettingsPage {
     in property <bool> hosting;
     in property <bool> allow-pairing;
+    in property <bool> audio-enabled;
     in property <int> port;
     in property <[TrustedItem]> trusted;
     in property <string> device-name;
@@ -879,6 +880,7 @@ component SettingsPage {
     in property <bool> animations;
     callback set-hosting(bool);
     callback set-allow-pairing(bool);
+    callback set-audio-enabled(bool);
     callback revoke(string);
     callback rename-device(string);
     callback set-dark(bool);
@@ -990,6 +992,21 @@ component SettingsPage {
                             label: "Animations";
                             checked: root.animations;
                             toggled(v) => { root.set-animations(v); }
+                        }
+                    }
+                }
+            }
+
+            SectionTitle { text: "SESSION DISTANTE"; }
+            Card {
+                VerticalLayout {
+                    SettingRow {
+                        title: "Son de l'ordinateur distant";
+                        description: "Joue le son système de l'ordinateur distant pendant une session (48 kHz, Opus).";
+                        Toggle {
+                            label: "Son de l'ordinateur distant";
+                            checked: root.audio-enabled;
+                            toggled(v) => { root.set-audio-enabled(v); }
                         }
                     }
                 }
@@ -1261,6 +1278,7 @@ export component AppWindow inherits Window {
     in property <string> local-address;
     in property <bool> hosting;
     in property <bool> allow-pairing;
+    in property <bool> audio-enabled;
     in property <int> port;
     in property <string> host-session-peer;
     in property <[ComputerItem]> computers;
@@ -1312,6 +1330,7 @@ export component AppWindow inherits Window {
     callback add-computer(string);
     callback set-hosting(bool);
     callback set-allow-pairing(bool);
+    callback set-audio-enabled(bool);
     callback stop-host-session();
     callback revoke(string);
     callback rename-device(string);
@@ -1390,6 +1409,7 @@ export component AppWindow inherits Window {
             height: parent.height;
             hosting: root.hosting;
             allow-pairing: root.allow-pairing;
+            audio-enabled: root.audio-enabled;
             port: root.port;
             trusted: root.trusted;
             device-name: root.device-name;
@@ -1398,6 +1418,7 @@ export component AppWindow inherits Window {
             animations: root.animations;
             set-hosting(v) => { root.set-hosting(v); }
             set-allow-pairing(v) => { root.set-allow-pairing(v); }
+            set-audio-enabled(v) => { root.set-audio-enabled(v); }
             revoke(id) => { root.revoke(id); }
             rename-device(n) => { root.rename-device(n); }
             set-dark(v) => { root.set-dark(v); }

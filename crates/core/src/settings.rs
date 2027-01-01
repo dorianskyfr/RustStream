@@ -59,6 +59,8 @@ pub struct Settings {
     pub hosting_enabled: bool,
     /// Accept pairing requests from new devices (each still needs approval).
     pub allow_pairing: bool,
+    /// Play the remote computer's system audio during a session.
+    pub audio_enabled: bool,
     pub host_port: u16,
     pub computers: Vec<SavedComputer>,
 }
@@ -75,6 +77,7 @@ impl Default for Settings {
             // Nothing is exposed on the network until the user opts in.
             hosting_enabled: false,
             allow_pairing: true,
+            audio_enabled: true,
             host_port: DEFAULT_PORT,
             computers: Vec::new(),
         }
@@ -133,6 +136,7 @@ impl Settings {
             fps,
             bitrate_kbps,
             codecs: vec![VideoCodec::H264],
+            audio: self.audio_enabled,
         }
     }
 }
@@ -177,6 +181,8 @@ mod tests {
         let s = Settings::default();
         assert!(!s.hosting_enabled, "hosting must be opt-in");
         assert_eq!(s.theme, Theme::Dark);
+        assert!(s.audio_enabled, "remote audio is on by default");
+        assert!(s.stream_request(0).audio);
     }
 
     #[test]
