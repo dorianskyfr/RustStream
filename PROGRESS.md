@@ -195,3 +195,10 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
   v1.0.0-rc2 with RustStream-Setup-1.0.0-rc2-x64.exe and the portable
   zip now exists on GitHub, awaiting Dorian's Publish click and the
   hardware validation grid before any stable 1.0.
+- Evening: Dorian hands-on tested the interface and reported the
+  popup menus needed two clicks to open — they were shown from the
+  trigger's `clicked` callback (fires on release), racing the
+  popup's close-on-click-outside handling. Fixed by opening on
+  pointer press (`Button` gained a `pressed` callback); version
+  1.0.0-rc3 (2e3c6f9), CI green, Release run #53199841769 succeeded,
+  rc3 DRAFT created the same way. Awaiting his hands-on retest.
