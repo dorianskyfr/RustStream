@@ -60,7 +60,7 @@ Windows 10/11 x64. Testé sur un seul PC portable (Intel Iris Xe) en boucle loca
 ## Limites connues
 
 - Matériel validé sur Intel seulement : NVIDIA/AMD non testés ; en repli logiciel OpenH264, le 1080p est loin de 60 i/s sur un portable, et même en matériel 60 i/s ne sont pas garanties (voir [BENCHMARKS.md](BENCHMARKS.md)).
-- Curseur distant non dessiné (le curseur local reste visible).
+- Curseur distant : implémenté (forme transmise et dessinée en surimpression côté client), en attente de validation sous Windows.
 - Bureaux HDR non pris en charge.
 - Pas d'accès au bureau sécurisé (UAC, Ctrl+Alt+Suppr) : limite volontaire de Windows.
 
