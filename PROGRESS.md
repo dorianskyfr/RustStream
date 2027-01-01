@@ -188,3 +188,10 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
 - The lockfile refresh moved rustls to 0.23.49, which deprecates
   `ring::default_provider()`; crypto_provider() keeps ring
   deliberately (#[allow(deprecated)] with the rationale in tls.rs).
+- CI #33 (a7714ee): first fully green CI — Windows job and cargo-deny
+  job both success. Tag v1.0.0-rc2 pushed on a7714ee; Release run
+  #53158674204 succeeded end to end (tests, release build, portable
+  zip, Inno Setup installer, draft release step). The draft pre-release
+  v1.0.0-rc2 with RustStream-Setup-1.0.0-rc2-x64.exe and the portable
+  zip now exists on GitHub, awaiting Dorian's Publish click and the
+  hardware validation grid before any stable 1.0.
