@@ -33,10 +33,19 @@
 
 Pour les connexions par Internet quand aucun des deux postes n'est joignable directement, un relais (`ruststream-relay`, auto-hébergeable) joue deux rôles bornés :
 
-- **Rendez-vous** : l'hôte publie un **code de session à 6 caractères** ; le client le saisit pour être présenté. Ce code est un *identifiant de rendez-vous*, **pas un secret d'authentification** : le connaître ne donne accès à rien. L'hôte exige ensuite l'appairage SAS ou un appareil déjà autorisé, exactement comme en direct. Le relais expire les codes au bout de 120 s d'inactivité, refuse les collisions et n'accepte qu'un seul client par session.
+- **Rendez-vous** : l'hôte publie un **code de session à 6 caractères** ; le client le saisit pour être présenté. Ce code est un *identifiant de rendez-vous*, **pas un secret d'authentification** : le connaître ne donne accès à rien. L'hôte exige ensuite l'appairage SAS ou un appareil déjà autorisé, exactement comme en direct. Le relais expire les codes au bout de 120 s d'inactivité, refuse les collisions et n'accepte qu'un seul appareil client par session : le même appareil peut reprendre son emplacement après une coupure (voir « Reconnexion automatique »), tout autre appareil est refusé.
 - **Transfert** : si la perforation NAT échoue, le relais transfère les datagrammes QUIC entre les deux postes sans jamais les interpréter. Le chiffrement et l'authentification restent de bout en bout ; côté hôte, le pair vu est l'adresse du relais (la limitation des tentatives d'appairage s'applique donc par adresse de relais, partagée entre ses utilisateurs).
 
 Ce que le relais apprend : les adresses IP des deux postes, les codes de session, l'empreinte publique de l'hôte, et le volume/horaires du trafic transféré. Il ne stocke rien sur disque. **Recommandation : auto-héberger son relais** (une commande, sur un VPS par exemple) plutôt que d'utiliser celui d'un tiers. Le transfert est plafonné par session (taille et débit) pour que le relais ne serve pas d'amplificateur de trafic.
+
+## Reconnexion automatique (phase 5)
+
+Quand une session établie meurt d'une perte réseau, le client se reconnecte seul (backoff exponentiel plafonné, fenêtre totale de 5 minutes, annulable à tout moment par l'utilisateur). La reconnexion ne change rien à l'authentification :
+
+- **Ce qui est vérifié** : exactement la même chose qu'à la première connexion — TLS mutuel avec preuve de possession des deux clés privées, empreinte de l'hôte épinglée côté client, liste de confiance côté hôte. C'est cette preuve cryptographique qui dispense de refaire la comparaison SAS humaine pour un appareil **déjà appairé**.
+- **Ce qui n'est jamais contourné** : un appareil inconnu ou révoqué repasse toujours par l'appairage SAS complet avec double confirmation humaine, reconnexion ou pas. La reconnexion ne retente d'ailleurs que les pertes réseau : un refus de l'hôte, une incohérence d'appairage ou une fin de session décidée par l'hôte arrêtent tout.
+- **Côté relais** : le client reprend son emplacement de rendez-vous en se ré-annonçant avec son empreinte publique (le relais refuse tout autre appareil pour ce code). Un tiers qui connaîtrait le code *et* usurperait cette empreinte publique pourrait au pire déloger le client légitime de son emplacement (déni de service sur le rendez-vous) ; il ne peut ni se faire passer pour lui — la poignée TLS échouerait — ni lire le trafic.
+- **État d'entrée** : à la coupure, l'hôte relâche toutes les entrées injectées (touches, boutons, manettes virtuelles débranchées) ; à la reconnexion, le client repart d'un état neutre et aucune entrée saisie pendant la coupure n'est rejouée.
 
 ## Journaux
 
