@@ -20,6 +20,7 @@ Dépendances unidirectionnelles : `protocol`, `security` et `telemetry` sont por
 | `security` | Identité d'appareil, empreintes, code d'appairage (SAS), liste de confiance, configurations TLS, limitation des tentatives |
 | `network` | Endpoints QUIC (Quinn), E/S de messages, envoi vidéo en datagrammes, découverte LAN |
 | `capture` | Capture DXGI Desktop Duplication ; mire synthétique pour tests/benchmarks |
+| `audio` | Capture WASAPI loopback et lecture WASAPI (Windows), codec Opus, tampon de jitter, conversions de format et rééchantillonnage |
 | `codec` | Traits encodeur/décodeur ; Media Foundation matériel (encodeur MFT, décodeur D3D11/DXVA — validés sur Intel Iris Xe) et OpenH264 logiciel en repli |
 | `input` | Injection `SendInput` avec suivi des touches enfoncées ; hook clavier côté client |
 | `telemetry` | Percentiles exacts sur fenêtre glissante, débits ; 100 % local |
@@ -28,13 +29,14 @@ Dépendances unidirectionnelles : `protocol`, `security` et `telemetry` sont por
 
 ## Transport
 
-Une connexion QUIC (TLS 1.3, ALPN `ruststream/2`, port UDP 47800 par défaut) porte trois canaux séparés par exigence de livraison :
+Une connexion QUIC (TLS 1.3, ALPN `ruststream/2`, port UDP 47800 par défaut) porte quatre canaux séparés par exigence de livraison :
 
 | Canal | Mécanisme QUIC | Contenu |
 |---|---|---|
 | Contrôle | flux bidirectionnel fiable | `Hello`, appairage, `Welcome`, demandes d'image clé, statistiques, `Goodbye` |
 | Entrées | flux unidirectionnel fiable client→hôte | événements clavier/souris (un relâchement de touche ne doit jamais être perdu) |
 | Vidéo | datagrammes non fiables | fragments d'images encodées |
+| Audio | datagrammes non fiables | une trame Opus par datagramme (type `0x03`) : 48 kHz stéréo, trames de 20 ms, séquence et horodatage en en-tête fixe ; tampon de jitter borné et dissimulation de perte (PLC) côté client |
 
 Les lecteurs de flux tournent dans des tâches dédiées qui alimentent des canaux : toutes les boucles `select!` sont annulables sans perte de données.
 
