@@ -212,3 +212,8 @@ Historique — 2026-11-17, Windows 11, Rust 1.100.0 :
   (c8bdad7, includes the rc3 menu fix): CI green (Windows +
   cargo-deny), Release run #53207175149 succeeded, rc4 DRAFT
   created. First real auto-update test will be rc4 -> next release.
+- 2027-01-02: at Dorian's request the rc4 draft was PUBLISHED as a
+  pre-release with full hand-written release notes (feature set,
+  known limitations, downloads). Verified via the public API:
+  draft=false, prerelease=true, assets = installer (13.1 MB),
+  portable zip (16.4 MB), SHA256SUMS.txt.
